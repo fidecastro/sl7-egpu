@@ -285,9 +285,14 @@ def detach(name, force, keep_tunnel):
     if keep_tunnel:
         return
 
+    kept = False
     for root in affected_roots:
         remaining = [d for d in functions() if root_of(d) == root]
-        if any(trusted(d) for d in remaining):
+        still = [d.name for d in remaining if trusted(d)]
+        if still:
+            kept = True
+            print(f'{" ".join(still)} still trusted: the dock stays authorised. '
+                  'Do not unplug it.')
             continue
         unheld = [d for d in remaining if not is_held(d)]
         if unheld:
@@ -298,7 +303,8 @@ def detach(name, force, keep_tunnel):
             print(f'Dock {dock.name} is no longer authorised for PCIe.')
         if not wait_for(lambda r=root: r not in roots() and not any(root_of(d) == r for d in functions()), 15):
             die(f'tunnelled root {root.name} did not finish tearing down; leave the dock plugged in')
-    print('The dock can be unplugged.')
+    if not kept:
+        print('The dock can be unplugged.')
 
 
 def main():
