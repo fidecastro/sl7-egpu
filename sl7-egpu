@@ -26,6 +26,7 @@ ROOTS = Path('/sys/bus/platform/drivers/qcom-pcie-usb4')
 POLICY = Path('/sys/module/pcie_qcom_usb4/parameters/allow_uncontained')
 DRM = Path('/sys/class/drm')
 HOLD = 'none-without-iommu'
+STATE = Path('/run/sl7-egpu')
 
 
 def die(msg):
@@ -208,11 +209,20 @@ def choose(name, candidates, what):
 def attach(name):
     if not functions():
         waiting = docks('0')
+        stuck = docks('1')
+        if not waiting and len(stuck) == 1:
+            # Authorised, but its root was refused or lost: start over.
+            print(f'Dock {stuck[0].name} is authorised but has no PCIe root; '
+                  'deauthorising it first.')
+            put(stuck[0] / 'authorized', '0')
+            wait_for(lambda: get(stuck[0] / 'authorized') == '0', 5)
+            waiting = docks('0')
         if len(waiting) != 1:
             die(f'expected one unauthorised dock, found {len(waiting)}')
         dock = waiting[0]
         print(f'Authorising {dock.name} ({get(dock / "device_name")}) for PCIe; '
               'everything behind it starts held.')
+        policy = get(POLICY)
         put(POLICY, 'Y')
         appeared = False
         try:
@@ -228,7 +238,7 @@ def attach(name):
                     pass
                 die(f'{name or "no graphics function"} did not appear behind the dock')
         finally:
-            put(POLICY, 'N')
+            put(POLICY, policy)
     dev = choose(name, [d for d in functions()
                         if not trusted(d) and (name or is_display(d))],
                  'a held function behind a dock')
@@ -250,6 +260,9 @@ def attach(name):
                 pass
         die(f'{dev.name} got no driver ({e.strerror}); it is held again. '
             'Is the driver module installed and loaded?')
+    if prev_pm is not None:
+        STATE.mkdir(mode=0o700, exist_ok=True)
+        (STATE / (dev.name + '.pm')).write_text(prev_pm + '\n')
     print(f'{dev.name} is bound to {driver(dev)}.')
     wait_for(lambda: any(n.name.startswith('renderD') for n in drm_nodes(dev)), 8)
     status()
@@ -266,6 +279,16 @@ def detach(name, force, keep_tunnel):
             affected_roots.append(r)
     if not targets and not name:
         affected_roots = roots()
+    if not affected_roots and not name and not keep_tunnel:
+        # No root at all: one that was refused or lost leaves its dock
+        # authorised.
+        stuck = docks('1')
+        for dock in stuck:
+            put(dock / 'authorized', '0')
+            print(f'Dock {dock.name} had no PCIe root; it is no longer authorised.')
+        print('The dock can be unplugged.' if stuck or docks('0') else
+              'No dock found.')
+        return
 
     for dev in targets:
         users, skipped = drm_users(dev)
@@ -277,10 +300,21 @@ def detach(name, force, keep_tunnel):
             die(f'{dev.name} is in use (open by: {who}; '
                 f'active outputs: {" ".join(outputs) or "none"}). Close those programs, '
                 'or log out of the desktop, and try again. Leave the dock plugged in.')
+        if not drm_nodes(dev) and driver(dev) and not force:
+            die(f'{dev.name} is bound to {driver(dev)} and is not a graphics device, '
+                'so this tool cannot tell whether it is in use (a mounted disk, a '
+                'network link). Stop using it, then detach with --force.')
     for dev in targets:
         put(root_of(dev) / 'distrust', dev.name)
         if not is_held(dev):
             die(f'{dev.name} did not return to the held state; leave the dock plugged in')
+        saved = STATE / (dev.name + '.pm')
+        if saved.exists():
+            try:
+                put(dev / 'power' / 'control', get(saved))
+            except OSError:
+                pass
+            saved.unlink()
         print(f'{dev.name} is held again: no driver, bus mastering off.')
     if keep_tunnel:
         return
