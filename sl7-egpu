@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Attach and detach one trusted graphics card behind a USB4 dock.
+
+The laptop has no IOMMU for tunnelled PCIe when Linux runs at EL1, so the
+driver holds every function behind a dock: no driver, bus mastering off.
+This tool is the supported way to lift that hold for one function you trust,
+and to put it back before the dock is unplugged.
+
+    sl7-egpu status
+    sudo sl7-egpu attach [0000:03:00.0]
+    sudo sl7-egpu detach [0000:03:00.0] [--force] [--keep-tunnel]
+
+A trusted function can read and write all of the laptop's memory. Trust only
+a card and a dock you own. Always detach before unplugging.
+"""
+import os
+import re
+import stat
+import sys
+import time
+from pathlib import Path
+
+TB = Path('/sys/bus/thunderbolt/devices')
+PCI = Path('/sys/bus/pci/devices')
+ROOTS = Path('/sys/bus/platform/drivers/qcom-pcie-usb4')
+POLICY = Path('/sys/module/pcie_qcom_usb4/parameters/allow_uncontained')
+DRM = Path('/sys/class/drm')
+HOLD = 'none-without-iommu'
+
+
+def die(msg):
+    sys.exit(f'sl7-egpu: {msg}')
+
+
+def get(path):
+    return path.read_text().strip()
+
+
+def put(path, value):
+    path.write_text(value + '\n')
+
+
+def wait_for(predicate, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def roots():
+    """Tunnelled root complexes that run without an IOMMU."""
+    if not ROOTS.is_dir():
+        return []
+    return [p.resolve() for p in ROOTS.iterdir()
+            if p.is_symlink() and (p / 'trust').exists()]
+
+
+def root_of(dev):
+    real = dev.resolve()
+    for root in roots():
+        if root in real.parents:
+            return root
+    return None
+
+
+def functions():
+    """Functions below a tunnelled root that are not PCI Express ports."""
+    found = []
+    for dev in sorted(PCI.iterdir()):
+        if root_of(dev) and int(get(dev / 'class'), 16) >> 8 != 0x0604:
+            found.append(dev)
+    return found
+
+
+def driver(dev):
+    link = dev / 'driver'
+    return link.resolve().name if link.is_symlink() else None
+
+
+def master(dev):
+    with (dev / 'config').open('rb') as f:
+        f.seek(4)
+        cmd = f.read(2)
+    return len(cmd) == 2 and cmd != b'\xff\xff' and bool(cmd[0] & 4)
+
+
+def trusted(dev):
+    root = root_of(dev)
+    return bool(root) and dev.name in get(root / 'trusted').split()
+
+
+def is_display(dev):
+    return int(get(dev / 'class'), 16) >> 16 == 0x03
+
+
+def docks(authorized):
+    return [d for d in sorted(TB.iterdir())
+            if re.fullmatch(r'\d+-[1-9]\d*', d.name)
+            and (d / 'authorized').exists()
+            and get(d / 'authorized') == authorized]
+
+
+def drm_nodes(dev):
+    real = dev.resolve()
+    return [n for n in DRM.iterdir()
+            if re.fullmatch(r'(card|renderD)\d+', n.name)
+            and (n / 'device').resolve() == real]
+
+
+def drm_users(dev):
+    ids = {tuple(map(int, get(n / 'dev').split(':'))) for n in drm_nodes(dev)}
+    users = {}
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            for fd in (proc / 'fd').iterdir():
+                try:
+                    s = fd.stat()
+                except OSError:
+                    continue
+                if stat.S_ISCHR(s.st_mode) and \
+                   (os.major(s.st_rdev), os.minor(s.st_rdev)) in ids:
+                    users[int(proc.name)] = get(proc / 'comm')
+                    break
+        except OSError:
+            continue
+    return users
+
+
+def active_outputs(dev):
+    active = []
+    for node in drm_nodes(dev):
+        if node.name.startswith('card'):
+            for conn in DRM.glob(node.name + '-*'):
+                enabled = conn / 'enabled'
+                if enabled.exists() and get(enabled) == 'enabled':
+                    active.append(conn.name)
+    return active
+
+
+def status():
+    if not roots():
+        print('No tunnelled PCIe root is running without an IOMMU.')
+        for dock in docks('0'):
+            print(f'Dock {dock.name} ({get(dock / "device_name")}) is not authorised.')
+        return
+    for dev in functions():
+        state = 'trusted' if trusted(dev) else 'held'
+        print(f'{dev.name}  {get(dev / "vendor")[2:]}:{get(dev / "device")[2:]}'
+              f'  class {get(dev / "class")}  {state}'
+              f'  driver {driver(dev) or "-"}'
+              f'  bus mastering {"on" if master(dev) else "off"}')
+        if drm_nodes(dev):
+            users = drm_users(dev)
+            print('    DRM nodes: ' + ' '.join(sorted(n.name for n in drm_nodes(dev))))
+            print('    open by: ' + (', '.join(f'{c} ({p})' for p, c in sorted(users.items())) or 'nobody'))
+            print('    active outputs: ' + (' '.join(active_outputs(dev)) or 'none'))
+
+
+def choose(name, candidates, what):
+    if name:
+        dev = PCI / name
+        if dev not in candidates:
+            die(f'{name} is not {what}')
+        return dev
+    if len(candidates) != 1:
+        die(f'{len(candidates)} functions are {what}; name one '
+            f'({" ".join(c.name for c in candidates) or "none found"})')
+    return candidates[0]
+
+
+def attach(name):
+    if not functions():
+        waiting = docks('0')
+        if len(waiting) != 1:
+            die(f'expected one unauthorised dock, found {len(waiting)}')
+        dock = waiting[0]
+        print(f'Authorising {dock.name} ({get(dock / "device_name")}) for PCIe; '
+              'everything behind it starts held.')
+        put(POLICY, 'Y')
+        try:
+            put(dock / 'authorized', '1')
+            if not wait_for(lambda: any(is_display(d) for d in functions()), 20):
+                die('no graphics function appeared behind the dock')
+        finally:
+            put(POLICY, 'N')
+    dev = choose(name, [d for d in functions()
+                        if not trusted(d) and (name or is_display(d))],
+                 'a held function behind a dock')
+    if driver(dev) or master(dev) or get(dev / 'driver_override') != HOLD:
+        die(f'{dev.name} is not in the held state')
+    print(f'Trusting {dev.name} ({get(dev / "vendor")[2:]}:{get(dev / "device")[2:]}). '
+          'No IOMMU confines it: its driver lets it read and write all memory.')
+    put(dev / 'power' / 'control', 'on')
+    try:
+        put(root_of(dev) / 'trust', dev.name)
+    except OSError as e:
+        die(f'{dev.name} got no driver ({e.strerror}); it is held again. '
+            'Is the module for this card installed?')
+    print(f'{dev.name} is bound to {driver(dev)}.')
+    wait_for(lambda: any(n.name.startswith('renderD') for n in drm_nodes(dev)), 8)
+    status()
+    print('Run "sudo sl7-egpu detach" before unplugging the dock.')
+
+
+def detach(name, force, keep_tunnel):
+    mine = [d for d in functions() if trusted(d)]
+    targets = [choose(name, mine, 'a trusted function')] if name else mine
+    for dev in targets:
+        users, outputs = drm_users(dev), active_outputs(dev)
+        if (users or outputs) and not force:
+            die(f'{dev.name} is in use (open by: '
+                f'{", ".join(f"{c} ({p})" for p, c in sorted(users.items())) or "nobody"}; '
+                f'active outputs: {" ".join(outputs) or "none"}). Close those programs, '
+                'or log out of the desktop, and try again. Leave the dock plugged in.')
+    for dev in targets:
+        put(root_of(dev) / 'distrust', dev.name)
+        if driver(dev) or master(dev) or get(dev / 'driver_override') != HOLD:
+            die(f'{dev.name} did not return to the held state; leave the dock plugged in')
+        print(f'{dev.name} is held again: no driver, bus mastering off.')
+    if keep_tunnel or any(trusted(d) for d in functions()):
+        return
+    for dock in docks('1'):
+        put(dock / 'authorized', '0')
+        print(f'Dock {dock.name} is no longer authorised for PCIe.')
+    if not wait_for(lambda: not functions(), 15):
+        die('devices behind the dock are still present')
+    print('The dock can be unplugged.')
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    flags = {a for a in sys.argv[1:] if a.startswith('--')}
+    if not args or args[0] not in ('status', 'attach', 'detach') or \
+       flags - {'--force', '--keep-tunnel'} or len(args) > 2:
+        sys.exit(__doc__)
+    name = args[1] if len(args) > 1 else None
+    if name and not re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]', name):
+        die('name the function like 0000:03:00.0')
+    if args[0] == 'status':
+        status()
+        return
+    if os.geteuid() != 0:
+        die('attach and detach need root')
+    if args[0] == 'attach':
+        attach(name)
+    else:
+        detach(name, '--force' in flags, '--keep-tunnel' in flags)
+
+
+if __name__ == '__main__':
+    main()
