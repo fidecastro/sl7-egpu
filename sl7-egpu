@@ -95,14 +95,31 @@ def is_display(dev):
     return int(get(dev / 'class'), 16) >> 16 == 0x03
 
 
-def docks(authorized):
-    return [d for d in sorted(TB.iterdir())
-            if re.fullmatch(r'\d+-[1-9]\d*', d.name)
-            and (d / 'authorized').exists()
-            and get(d / 'authorized') == authorized]
+def is_held(dev):
+    return not driver(dev) and not master(dev) and get(dev / 'driver_override') == HOLD
+
+
+def docks(authorized=None):
+    found = []
+    if not TB.is_dir():
+        return found
+    for d in sorted(TB.iterdir()):
+        if re.fullmatch(r'\d+-[1-9a-f][0-9a-f]*', d.name) and \
+           (d / 'authorized').exists():
+            if authorized is None or get(d / 'authorized') == authorized:
+                found.append(d)
+    return found
+
+
+def docks_of_root(root, authorized=None):
+    """Docks attached below the same USB4 host router as @root."""
+    router = root.resolve().parent
+    return [d for d in docks(authorized) if router in d.resolve().parents]
 
 
 def drm_nodes(dev):
+    if not DRM.is_dir():
+        return []
     real = dev.resolve()
     return [n for n in DRM.iterdir()
             if re.fullmatch(r'(card|renderD)\d+', n.name)
@@ -111,21 +128,31 @@ def drm_nodes(dev):
 
 def drm_users(dev):
     ids = {tuple(map(int, get(n / 'dev').split(':'))) for n in drm_nodes(dev)}
+    if not ids:
+        return {}, 0
     users = {}
+    skipped = 0
     for proc in Path('/proc').glob('[0-9]*'):
         try:
-            for fd in (proc / 'fd').iterdir():
-                try:
-                    s = fd.stat()
-                except OSError:
-                    continue
-                if stat.S_ISCHR(s.st_mode) and \
-                   (os.major(s.st_rdev), os.minor(s.st_rdev)) in ids:
-                    users[int(proc.name)] = get(proc / 'comm')
-                    break
+            fds = list((proc / 'fd').iterdir())
+        except PermissionError:
+            skipped += 1
+            continue
         except OSError:
             continue
-    return users
+        for fd in fds:
+            try:
+                s = fd.stat()
+            except OSError:
+                continue
+            if stat.S_ISCHR(s.st_mode) and \
+               (os.major(s.st_rdev), os.minor(s.st_rdev)) in ids:
+                try:
+                    users[int(proc.name)] = get(proc / 'comm')
+                except OSError:
+                    users[int(proc.name)] = '?'
+                break
+    return users, skipped
 
 
 def active_outputs(dev):
@@ -146,15 +173,23 @@ def status():
             print(f'Dock {dock.name} ({get(dock / "device_name")}) is not authorised.')
         return
     for dev in functions():
-        state = 'trusted' if trusted(dev) else 'held'
+        if trusted(dev):
+            state = 'trusted'
+        elif is_held(dev):
+            state = 'held'
+        else:
+            state = 'UNHELD (manual)'
         print(f'{dev.name}  {get(dev / "vendor")[2:]}:{get(dev / "device")[2:]}'
               f'  class {get(dev / "class")}  {state}'
               f'  driver {driver(dev) or "-"}'
               f'  bus mastering {"on" if master(dev) else "off"}')
         if drm_nodes(dev):
-            users = drm_users(dev)
+            users, skipped = drm_users(dev)
+            who = ', '.join(f'{c} ({p})' for p, c in sorted(users.items())) or 'nobody'
+            if skipped:
+                who += ' (incomplete: run with sudo to check all processes)'
             print('    DRM nodes: ' + ' '.join(sorted(n.name for n in drm_nodes(dev))))
-            print('    open by: ' + (', '.join(f'{c} ({p})' for p, c in sorted(users.items())) or 'nobody'))
+            print('    open by: ' + who)
             print('    active outputs: ' + (' '.join(active_outputs(dev)) or 'none'))
 
 
@@ -179,25 +214,42 @@ def attach(name):
         print(f'Authorising {dock.name} ({get(dock / "device_name")}) for PCIe; '
               'everything behind it starts held.')
         put(POLICY, 'Y')
+        appeared = False
         try:
             put(dock / 'authorized', '1')
-            if not wait_for(lambda: any(is_display(d) for d in functions()), 20):
-                die('no graphics function appeared behind the dock')
+            if name:
+                appeared = wait_for(lambda: any(d.name == name for d in functions()), 20)
+            else:
+                appeared = wait_for(lambda: any(is_display(d) for d in functions()), 20)
+            if not appeared:
+                try:
+                    put(dock / 'authorized', '0')
+                except OSError:
+                    pass
+                die(f'{name or "no graphics function"} did not appear behind the dock')
         finally:
             put(POLICY, 'N')
     dev = choose(name, [d for d in functions()
                         if not trusted(d) and (name or is_display(d))],
                  'a held function behind a dock')
-    if driver(dev) or master(dev) or get(dev / 'driver_override') != HOLD:
+    if not is_held(dev):
         die(f'{dev.name} is not in the held state')
     print(f'Trusting {dev.name} ({get(dev / "vendor")[2:]}:{get(dev / "device")[2:]}). '
           'No IOMMU confines it: its driver lets it read and write all memory.')
-    put(dev / 'power' / 'control', 'on')
+    pm_ctrl = dev / 'power' / 'control'
+    prev_pm = get(pm_ctrl) if pm_ctrl.exists() else None
+    if prev_pm is not None:
+        put(pm_ctrl, 'on')
     try:
         put(root_of(dev) / 'trust', dev.name)
     except OSError as e:
+        if prev_pm is not None:
+            try:
+                put(pm_ctrl, prev_pm)
+            except OSError:
+                pass
         die(f'{dev.name} got no driver ({e.strerror}); it is held again. '
-            'Is the module for this card installed?')
+            'Is the driver module installed and loaded?')
     print(f'{dev.name} is bound to {driver(dev)}.')
     wait_for(lambda: any(n.name.startswith('renderD') for n in drm_nodes(dev)), 8)
     status()
@@ -207,25 +259,45 @@ def attach(name):
 def detach(name, force, keep_tunnel):
     mine = [d for d in functions() if trusted(d)]
     targets = [choose(name, mine, 'a trusted function')] if name else mine
+    affected_roots = []
     for dev in targets:
-        users, outputs = drm_users(dev), active_outputs(dev)
-        if (users or outputs) and not force:
-            die(f'{dev.name} is in use (open by: '
-                f'{", ".join(f"{c} ({p})" for p, c in sorted(users.items())) or "nobody"}; '
+        r = root_of(dev)
+        if r and r not in affected_roots:
+            affected_roots.append(r)
+    if not targets and not name:
+        affected_roots = roots()
+
+    for dev in targets:
+        users, skipped = drm_users(dev)
+        outputs = active_outputs(dev)
+        if (users or outputs or skipped) and not force:
+            who = ', '.join(f'{c} ({p})' for p, c in sorted(users.items())) or 'nobody'
+            if skipped:
+                who += f' ({skipped} unreadable processes)'
+            die(f'{dev.name} is in use (open by: {who}; '
                 f'active outputs: {" ".join(outputs) or "none"}). Close those programs, '
                 'or log out of the desktop, and try again. Leave the dock plugged in.')
     for dev in targets:
         put(root_of(dev) / 'distrust', dev.name)
-        if driver(dev) or master(dev) or get(dev / 'driver_override') != HOLD:
+        if not is_held(dev):
             die(f'{dev.name} did not return to the held state; leave the dock plugged in')
         print(f'{dev.name} is held again: no driver, bus mastering off.')
-    if keep_tunnel or any(trusted(d) for d in functions()):
+    if keep_tunnel:
         return
-    for dock in docks('1'):
-        put(dock / 'authorized', '0')
-        print(f'Dock {dock.name} is no longer authorised for PCIe.')
-    if not wait_for(lambda: not functions(), 15):
-        die('devices behind the dock are still present')
+
+    for root in affected_roots:
+        remaining = [d for d in functions() if root_of(d) == root]
+        if any(trusted(d) for d in remaining):
+            continue
+        unheld = [d for d in remaining if not is_held(d)]
+        if unheld:
+            die('cannot deauthorise while functions are still unheld/bound: '
+                f'{" ".join(d.name for d in unheld)}; unbind them first and leave the dock plugged in')
+        for dock in docks_of_root(root, '1'):
+            put(dock / 'authorized', '0')
+            print(f'Dock {dock.name} is no longer authorised for PCIe.')
+        if not wait_for(lambda r=root: r not in roots() and not any(root_of(d) == r for d in functions()), 15):
+            die(f'tunnelled root {root.name} did not finish tearing down; leave the dock plugged in')
     print('The dock can be unplugged.')
 
 
