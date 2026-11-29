@@ -28,7 +28,11 @@ case "${1:-}" in
     install -m 0755 "$here/sl7-egpu" "$bin"
     install -d -m 0755 "$conf"
     install -m 0600 "$here/system/auto.conf.example" "$conf/auto.conf.example"
-    echo "Installed $bin. Automatic attach is off; see docs/auto.md."
+    if [[ -e $rule ]]; then
+        echo "Installed $bin. Automatic attach stays on."
+    else
+        echo "Installed $bin. Automatic attach is off; see docs/auto.md."
+    fi
     ;;
 --enable-auto)
     install -m 0755 "$here/sl7-egpu" "$bin"

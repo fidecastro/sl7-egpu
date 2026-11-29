@@ -24,7 +24,7 @@ sudo ./sl7-egpu detach
 
 One Python file, standard library only. Root is required for everything except `status` and `docks`.
 
-## Installing & optional automatic plug-in attach (`v0.2.0`)
+## Installing & optional automatic plug-in attach
 
 ```bash
 sudo ./install.sh                  # installs sl7-egpu to /usr/local/bin
@@ -34,6 +34,8 @@ sudo ./install.sh --enable-auto    # optional: udev + systemd hooks for allowlis
 Automatic attach is **off by default** and requires a root-owned `/etc/sl7-egpu/auto.conf` matching **both** a specific dock and a specific GPU ID (unlisted docks are untouched; a listed dock with a different card is released back to held). Interrupt mode (`msi = auto`) is picked automatically per port (MSI on hinge, legacy INTx on trackpad). If the cable is accidentally pulled without running `detach`, the next plug finishes leftover cleanup automatically and re-attaches.
 
 **Hardware-verified on both ports** with [`surface-laptop-7-usb4` `v0.1.1-alpha`](https://github.com/fidecastro/surface-laptop-7-usb4/releases/tag/v0.1.1-alpha) — including real plug-in binds for both AMD and NVIDIA, hinge-side CUDA compute, and idle Radeon pull-and-replug recovery. See [docs/auto.md](docs/auto.md) for setup, systemd sleep/shutdown hooks, and security trade-offs (an allowlist keeps out accidents and unknown hardware, not a physical attacker who can spoof your dock and card IDs).
+
+**Since `v0.2.1`:** `attach` turns off the corrected-error interrupt of the tunnel's root port before it trusts a card. A Tesla P4's link retries continuously while the card idles, and each retry used to raise an interrupt: up to 40,000 a second, enough to stall the trackpad and hang other drivers. If your laptop turned sluggish after a program first used the card, this is the fix; see [docs/nvidia.md](docs/nvidia.md#what-to-expect-from-the-link).
 
 ---
 
