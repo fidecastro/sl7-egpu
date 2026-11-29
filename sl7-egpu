@@ -26,6 +26,7 @@ import argparse
 import contextlib
 import errno
 import fcntl
+import fnmatch
 import grp
 import json
 import os
@@ -326,15 +327,27 @@ def resolve_alias(dev):
             for n in run('modprobe', '-R', get(dev / 'modalias')).split()]
 
 
+def module_file(name, module_dir):
+    files = [f for f in (module_dir / (name + s) for s in ('.ko', '.ko.zst', '.ko.xz'))
+             if f.is_file()]
+    if not files:
+        raise RuntimeError(f'no {name}.ko in {module_dir}')
+    return files[0]
+
+
 def load_module(name, module_dir, options):
     if module_dir:
-        files = [f for f in (module_dir / (name + s) for s in ('.ko', '.ko.zst', '.ko.xz'))
-                 if f.is_file()]
-        if not files:
-            raise RuntimeError(f'no {name}.ko in {module_dir}')
-        run('insmod', files[0], *options)
+        run('insmod', module_file(name, module_dir), *options)
     else:
         run('modprobe', name, *options)
+
+
+def module_claims(dev, name, module_dir):
+    """Whether the module, not yet loaded, lists @dev among its aliases."""
+    target = module_file(name, module_dir) if module_dir else name
+    alias = get(dev / 'modalias')
+    return any(fnmatch.fnmatchcase(alias, pattern)
+               for pattern in run('modinfo', '-F', 'alias', target).split())
 
 
 def unload_module(name):
@@ -666,10 +679,11 @@ def authorise_dock(name, undo, problems):
         die('the admission switch could not be put back; undoing the attach')
 
 
-def names_driver(root):
-    """Whether this kernel's trust attribute takes "<function> <driver>"."""
+def trust_forms(root):
+    """What this kernel's trust attribute accepts; only "function" on a
+    kernel without the attribute that says so."""
     forms = root / 'trust_forms'
-    return forms.exists() and 'function driver' in forms.read_text().splitlines()
+    return forms.read_text().splitlines() if forms.exists() else ['function']
 
 
 def distrust(dev):
@@ -751,6 +765,8 @@ def attach(args):
         journal['name'] = dev.name
         save_state(dev.name, state)
         fresh = False
+        trust_as = dev.name     # what is written to the trust attribute
+        load_after = None       # the module's options, when it loads after trust
         if profile:
             core = profile['module']
             setting = '1' if want_msi == 'Y' else '0'
@@ -759,43 +775,9 @@ def attach(args):
                 if key == profile['msi_option'] and value != setting:
                     die(f'--option {opt} contradicts {"--no-msi" if args.no_msi else "MSI"}; '
                         'nothing was changed')
-            named = names_driver(root_of(dev))
-            if named:
-                print(f'The kernel binds {args.driver} and nothing else to {dev.name}; '
-                      'other drivers are left as they are.')
-            else:
-                print('This kernel cannot name the driver at trust. Clearing the other '
-                      'candidates first; one that registers in between could still bind.')
-                try:
-                    # Let udev finish loading whatever the new device asked for.
-                    run('udevadm', 'settle', '--timeout=10')
-                    state['reload'] = clear_competitors(dev, core)
-                except RuntimeError as e:
-                    die(f'cannot tell which drivers would claim {dev.name} ({e}); '
-                        'it stays held.')
-            save_state(dev.name, state)
-            for mod in state['reload']:
-                undo.callback(step, problems, f'{mod} was not loaded again',
-                              reload_module, mod)
-            if not module_loaded(core):
-                options = list(profile['options'])
-                options.append(f'{profile["msi_option"]}={setting}')
-                options += args.option
-                try:
-                    load_module(core, module_dir, options)
-                except RuntimeError as e:
-                    die(f'the {core} driver is not available ({e}). {dev.name} stays held.')
-                fresh = True
-                state['loaded'].append(core)
-                save_state(dev.name, state)
-                undo.callback(step, problems, f'{core} is still loaded', unload_module, core)
-                print(f'Loaded {core} ({" ".join(options)}).')
-                seen = module_setting(profile, profile['msi_setting'])
-                if seen != setting:
-                    die(f'{core} reports {profile["msi_setting"]}='
-                        f'{seen if seen is not None else "(unreadable)"}, not {setting}; '
-                        f'{dev.name} stays held.')
-            else:
+            forms = trust_forms(root_of(dev))
+            if module_loaded(core):
+                # It already drives another card. Its settings are what they are.
                 if args.option or module_dir:
                     die(f'{core} is already loaded, so --module-dir and --option cannot '
                         f'take effect. Unload it or drop them. {dev.name} stays held.')
@@ -805,18 +787,54 @@ def attach(args):
                         f'{seen if seen is not None else "(unreadable)"}, but this attach '
                         f'needs {setting}. Unload it, or use '
                         f'{"--no-msi" if setting == "1" else "MSI"}. {dev.name} stays held.')
+                if 'function driver' in forms:
+                    trust_as = f'{dev.name} {args.driver}'
+                    print(f'The kernel binds {args.driver} and nothing else to {dev.name}; '
+                          'other drivers are left as they are.')
+                else:
+                    print('This kernel cannot name the driver at trust. Clearing the other '
+                          'candidates first; one that registers in between could still bind.')
+                    try:
+                        # Let udev finish loading whatever the new device asked for.
+                        run('udevadm', 'settle', '--timeout=10')
+                        state['reload'] = clear_competitors(dev, core)
+                        save_state(dev.name, state)
+                        for mod in state['reload']:
+                            undo.callback(step, problems, f'{mod} was not loaded again',
+                                          reload_module, mod)
+                        rivals = [n for n in resolve_alias(dev)
+                                  if n != core.replace('-', '_') and module_loaded(n)]
+                    except RuntimeError as e:
+                        die(f'cannot tell which drivers would claim {dev.name} ({e}); '
+                            'it stays held.')
+                    if rivals:
+                        die(f'{" ".join(rivals)} loaded again before trust could be granted; '
+                            f'{dev.name} stays held.')
+            else:
+                # The driver is not loaded. NVIDIA's leaves again unless it
+                # probes a card while it registers, so the card is reserved
+                # for it first and the module is loaded after.
+                if 'function driver reserve' not in forms:
+                    die(f'{core} is not loaded, and it does not stay loaded without a card '
+                        f'to probe. Reserving {dev.name} for it first needs a kernel whose '
+                        'trust_forms attribute lists "function driver reserve" (patch 0024); '
+                        f'this one does not. {dev.name} stays held.')
+                try:
+                    listed = module_claims(dev, core, module_dir)
+                except RuntimeError as e:
+                    die(f'cannot read which devices the {core} module claims ({e}); '
+                        f'{dev.name} stays held.')
+                if not listed:
+                    die(f'the {core} module does not list {dev.name} ({ident(dev)}); '
+                        'it stays held.')
+                load_after = list(profile['options'])
+                load_after.append(f'{profile["msi_option"]}={setting}')
+                load_after += args.option
+                trust_as = f'{dev.name} {args.driver} reserve'
+                print(f'Reserving {dev.name} for {args.driver} before the module loads: '
+                      'no other driver can probe the card.')
             if not is_held(dev):
-                die(f'{dev.name} left the held state while its driver loaded '
-                    f'({hold_state(dev)})')
-            try:
-                rivals = [] if named else \
-                    [n for n in resolve_alias(dev)
-                     if n != core.replace('-', '_') and module_loaded(n)]
-            except RuntimeError as e:
-                die(f'cannot tell which drivers would claim {dev.name} ({e}); it stays held.')
-            if rivals:
-                die(f'{" ".join(rivals)} loaded again before trust could be granted; '
-                    f'{dev.name} stays held.')
+                die(f'{dev.name} left the held state ({hold_state(dev)})')
 
         print(f'Trusting {dev.name} ({ident(dev)}). '
               'No IOMMU confines it: its driver lets it read and write all memory.')
@@ -839,15 +857,13 @@ def attach(args):
             if get(MSI) != want_msi:
                 die(f'trusted_msi would not take {want_msi}; {dev.name} stays held.')
         msi_allowed = get(MSI) == 'Y'
-        by_name = bool(profile) and names_driver(root_of(dev))
         try:
-            put(root_of(dev) / 'trust',
-                f'{dev.name} {args.driver}' if by_name else dev.name)
+            put(root_of(dev) / 'trust', trust_as)
         except OSError as e:
             why = {errno.ENOENT: f'no PCI driver called {args.driver} is registered',
                    errno.ENXIO: f'the {args.driver} driver does not list this card'}
             die(f'{dev.name} got no driver '
-                f'({why.get(e.errno, e.strerror) if by_name else e.strerror}); '
+                f'({why.get(e.errno, e.strerror) if trust_as != dev.name else e.strerror}); '
                 'it is held again. Is the driver module installed and loaded?')
         # From here a failure must take trust back before anything else.
         undo.callback(withdraw, dev, problems)
@@ -857,9 +873,28 @@ def attach(args):
                 die(f'trusted_msi could not be put back to {prev_msi}; withdrawing trust.')
             del state['msi']
             save_state(dev.name, state)
+        if load_after is not None:
+            try:
+                load_module(core, module_dir, load_after)
+            except RuntimeError as e:
+                die(f'the {core} driver did not load ({e}); trust is being withdrawn.')
+            fresh = True
+            state['loaded'].append(core)
+            save_state(dev.name, state)
+            undo.callback(step, problems, f'{core} is still loaded', unload_module, core)
+            print(f'Loaded {core} ({" ".join(load_after)}).')
         if profile and driver(dev) != args.driver:
-            die(f'{dev.name} was claimed by {driver(dev)}, not {args.driver}; '
-                'trust is being withdrawn.')
+            die(f'{dev.name} ' +
+                (f'was claimed by {driver(dev)}, not {args.driver}' if driver(dev)
+                 else f'was not bound by {args.driver}') + '; trust is being withdrawn.')
+        if load_after is not None:
+            # Only a loaded driver reports its settings: checked now, before
+            # any program opens the card.
+            seen = module_setting(profile, profile['msi_setting'])
+            if seen != setting:
+                die(f'{core} reports {profile["msi_setting"]}='
+                    f'{seen if seen is not None else "(unreadable)"}, not {setting}; '
+                    'trust is being withdrawn.')
         print(f'{dev.name} is bound to {driver(dev)}'
               f'{", MSI allowed" if msi_allowed else ", legacy interrupt"}.')
 
@@ -984,7 +1019,8 @@ def cleanup(name, state):
             else:
                 print(f'    {core} still drives {" ".join(sharing)}: its modules and '
                       'device nodes are left in place.')
-            state['loaded'], state['nodes'], state['reload'] = [], [], []
+            # What was unloaded to make room is still put back below.
+            state['loaded'], state['nodes'] = [], []
         else:
             for mod in (compute, core):
                 if mod in state.get('loaded', []):

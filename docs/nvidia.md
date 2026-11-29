@@ -21,8 +21,11 @@ is, never grants trust; only an explicit `attach` does.
 | Result on the bench | 6,127 checked CUDA launches in one open session over 90 s, every result verified on the CPU |
 
 That result came from the bench runner, with the same kernel attributes this
-tool uses. **This tool's NVIDIA path has only been run against fixtures**
-(`tests/sl7-egpu-fixtures`), not yet on the card. Any other card is refused
+tool uses. **This tool's NVIDIA path has not bound the card yet.** Its first form, which
+loaded the module before trust, was run on the card on build 26 and stopped
+there, before any trust, with everything restored: the module left with
+`ENODEV`. The order described below has only been run against fixtures
+(`tests/sl7-egpu-fixtures`). Any other card is refused
 unless `--unverified` is given.
 
 ## Before
@@ -45,37 +48,41 @@ In order, and undone in reverse if any step fails:
    moment. Every function behind it starts held.
 2. Picks the held NVIDIA function (or the one named) and checks it is a card
    this path has been run with.
-3. Makes sure `nvidia` and nothing else can claim the card. How depends on
-   the kernel, and the tool says which it is doing:
-   - **A kernel whose `trust` takes a driver name** (the `trust_forms`
-     attribute lists `function driver`): the tool writes `<function> nvidia`
-     and the kernel binds that driver or none. Other drivers are not touched,
-     loaded or not, in use or not.
-   - **Any other kernel, including build 26:** trust binds the first matching
-     driver that registered, so the tool unloads any other loaded module that
-     would claim the card, Nouveau in practice, and reloads it at detach. **If
-     that module drives another device, the attach is refused** and nothing is
-     changed. A driver that registers between the last check and the bind
-     could still win; the tool checks afterwards and withdraws trust, which is
-     after that driver's probe has run.
-4. Loads `nvidia` with `NVreg_ModifyDeviceFiles=0 NVreg_EnableMSI=1` and any
-   `--option`, and requires the driver to report that MSI setting
-   (`/proc/driver/nvidia/params`); unreadable counts as wrong. A module
-   that is already loaded is used only if it reports the MSI setting this
-   attach needs; `--option` and `--module-dir` are refused with it, since they
-   could not take effect.
-5. Sets the card's runtime power control to `on`, sets `trusted_msi` to what
+3. Works out how `nvidia`, and nothing else, will get the card. NVIDIA's
+   module does not stay loaded unless it probes a card while it registers
+   ("No NVIDIA devices probed", `ENODEV`), and a held card is not offered to
+   it. So the order depends on whether the module is already loaded, and the
+   tool says which case it is in:
+   - **`nvidia` not loaded** (the normal case on this laptop): the card is
+     reserved for `nvidia` first, by writing `<function> nvidia reserve` to
+     `trust`, and the module is loaded after that. No other driver can probe
+     the card at any point, in whatever order drivers register; Nouveau is
+     not unloaded or touched. This needs a kernel whose `trust_forms`
+     attribute lists `function driver reserve` (patch 0024). **On build 26
+     the attach is refused here**, before anything is changed. Before
+     reserving, the tool checks with `modinfo` that the module lists the
+     card, because the kernel cannot check a driver that is not registered.
+   - **`nvidia` already loaded for another card:** it is used only if it
+     reports the MSI setting this attach needs; `--option` and `--module-dir`
+     are refused, since they could not take effect. With patch 0024 the tool
+     writes `<function> nvidia` and the kernel binds that driver or none.
+     Without it, the tool unloads any other loaded module that would claim
+     the card and reloads it at detach, refuses if that module drives another
+     device, and stops if it cannot read the list of candidates or udev does
+     not settle; a driver that registers between the last check and the bind
+     could still win there.
+4. Sets the card's runtime power control to `on`, sets `trusted_msi` to what
    this attach asks for (`Y`, or `N` with `--no-msi`, whatever the host had),
-   writes the function to `trust`, and puts `trusted_msi` back. Checks that
-   `nvidia`, and nothing else, bound.
+   writes to `trust`, and puts `trusted_msi` back.
+5. Loads `nvidia`, if it was not loaded, with
+   `NVreg_ModifyDeviceFiles=0 NVreg_EnableMSI=1` and any `--option`; it binds
+   the reserved card as it registers. Checks that `nvidia` bound, and that
+   the driver now reports that MSI setting (`/proc/driver/nvidia/params`;
+   unreadable counts as wrong). This is before any program opens the card.
 6. Makes `/dev/nvidiactl`, and `/dev/nvidia0` when this attach started the
    driver and the card is its only device, loads `nvidia-uvm` and makes its two
    nodes. They are root-only unless `--group` names a group that may use the
    card.
-
-Without a driver name at trust, a list of candidate drivers that cannot be
-read, or a udev that does not settle, stops the attach before any trust: the
-tool cannot tell what would bind.
 
 The admission switch is recorded before it is changed, apart from any
 function. If it cannot be put back, no further attach is accepted and `detach`
@@ -151,9 +158,9 @@ and the tool has no observer: it does not gate anything on the link.
 
 ## Limits
 
-- On a kernel whose `trust` cannot name the driver, the tool has to clear the
-  other candidates first, and a host that uses Nouveau for another card cannot
-  attach an NVIDIA card.
+- On a kernel without patch 0024 (build 26 included) a card cannot be attached
+  unless `nvidia` is already loaded for another card. The bench got round this
+  with a pci-stub reservation; the tool does not.
 - With the `nvidia` module already loaded for another card, the tool leaves the
   module and this card's device node to NVIDIA's own tools, and counts any
   NVIDIA client as a reason not to detach.
@@ -161,8 +168,10 @@ and the tool has no observer: it does not gate anything on the link.
   that an idle, bound `nvidia` has a use count of zero once `nvidia-uvm` is
   unloaded, and that the first card of a fresh driver instance is minor 0. If
   the first is wrong somewhere, detach refuses when it need not.
-- The kernel change that lets `trust` name the driver exists as patch 0024 on
-  the `named-trust` branch. It compiles; it has not been built into a kernel
-  or run.
+- Patch 0024 is on the `named-trust` branch. It compiles; it has not been
+  built into a kernel or run.
+- With `reserve`, the kernel takes the driver's name on trust: it cannot read
+  the ID table of a driver that is not registered. The tool's `modinfo` check
+  stands in for that.
 - Other NVIDIA cards, the trackpad-side port, sleep with the card attached and
   a display on the card have not been run.
