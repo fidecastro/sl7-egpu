@@ -601,6 +601,30 @@ class NvidiaP4(Case):
         self.assertEqual(self.m.modules(), ['nouveau'])
         self.held_and_quiet()
 
+    def test_core_stays_while_trust_cannot_be_withdrawn(self):
+        real = self.m.params
+        self.m.params = lambda msi: real('0' if msi == '1' else msi)
+        self.m.refuse.add(('distrust', GPU))
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        dev = self.m.dev()
+        self.assertEqual(self.m.at_unload, [])               # no unload was attempted
+        self.assertIn('is STILL TRUSTED', out)
+        self.assertIn('left loaded until trust is withdrawn', out)
+        self.assertTrue(self.t.trusted(dev))
+        self.assertEqual(self.t.driver(dev), 'nvidia')        # still bound: nothing pulled from under it
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '1')
+        self.assertIn('nvidia', self.m.modules())
+        self.assertIn('nvidia', self.t.saved_state(GPU)['loaded'])
+        self.assertEqual(self.t.get(self.t.MSI), 'N')
+        # The write works again: detach withdraws, verifies, then unloads.
+        self.m.refuse.clear()
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.at_unload, [(False, None, True)])
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
     def test_fresh_core_will_not_unload_after_a_settings_failure(self):
         real = self.m.params
         self.m.params = lambda msi: real('0' if msi == '1' else msi)

@@ -690,21 +690,34 @@ def distrust(dev):
     put(root_of(dev) / 'distrust', dev.name)
 
 
-def withdraw(dev, problems):
-    """Take trust back and verify the hold; a doubt is kept in @problems."""
+def withdraw(dev, problems, outcome):
+    """Take trust back and verify the hold; a doubt is kept in @problems.
+    @outcome['done'] says whether what depends on it may go ahead: the
+    function is gone, or it is no longer trusted and verified held."""
     if not dev.exists():
         return
     if trusted(dev):
         quietly(distrust, dev)
-    if not is_held(dev):
+    if trusted(dev):
+        outcome['done'] = False
+        problems.append(f'{dev.name} is STILL TRUSTED: trust could not be withdrawn; '
+                        'leave the dock plugged in')
+    elif not is_held(dev):
+        outcome['done'] = False
         problems.append(f'{dev.name} is NOT verified held ({hold_state(dev)}): '
                         'leave the dock plugged in')
 
 
-def run_later(steps):
-    """Undo steps that must come after trust is withdrawn. ExitStack runs
-    callbacks last-in first-out, so this is registered before the trust
-    write and filled afterwards."""
+def run_later(steps, outcome, problems):
+    """Undo steps that must come after trust is withdrawn, and only if it
+    was. ExitStack runs callbacks last-in first-out, so this is registered
+    before the trust write and filled afterwards. Skipped steps stay on
+    record for detach."""
+    if not outcome['done']:
+        if steps:
+            problems.append('the driver this attach loaded is left loaded until '
+                            'trust is withdrawn')
+        return
     for action, args in reversed(steps):
         action(*args)
 
@@ -868,7 +881,8 @@ def attach(args):
         # Runs after trust has been withdrawn and the hold checked: a driver
         # this attach loaded is not unloaded from under a trusted card.
         after_withdrawal = []
-        undo.callback(run_later, after_withdrawal)
+        withdrawal = {'done': True}
+        undo.callback(run_later, after_withdrawal, withdrawal, problems)
         try:
             put(root_of(dev) / 'trust', trust_as)
         except OSError as e:
@@ -878,7 +892,7 @@ def attach(args):
                 f'({why.get(e.errno, e.strerror) if trust_as != dev.name else e.strerror}); '
                 'it is held again. Is the driver module installed and loaded?')
         # From here a failure must take trust back before anything else.
-        undo.callback(withdraw, dev, problems)
+        undo.callback(withdraw, dev, problems, withdrawal)
         if want_msi:
             policy_back(MSI, prev_msi, problems)
             if problems:
