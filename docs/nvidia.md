@@ -19,7 +19,7 @@ forms.
 
 | Port | Interrupt | Result with this tool |
 |---|---|---|
-| Hinge | MSI (the default) | Reserved, loaded a fresh `nvidia`, bound and got its dedicated MSI, twice. Both attempts stopped before CUDA under a strict pre-compute error check (+18 and +16 root corrected errors after the first open, while the P4 replay count stayed flat). Not a tool failure, and no CUDA result with the tool on this port yet |
+| Hinge | MSI (the default) | Checked CUDA transfer through the automatic attach on a real plug: 16 KiB uploaded, a kernel run on the card, 16 KiB downloaded, **4,096 of 4,096 words** matched; NVML reported 7.5 GiB; link at 8 GT/s x4 throughout the work; `detach` refused while the client held the card. Four earlier attempts on this port bound and got MSI but were stopped before CUDA by the bench's own check, which counted the root port still reporting, a few milliseconds after the open, corrected errors from the dip during it |
 | Trackpad | `--no-msi` (this port has no MSI at EL1) | First attempt stopped at CUDA context creation on one new replay timeout. After power-cycling the enclosure: 16 KiB uploaded, a kernel run on the card, 16 KiB downloaded, **4,096 of 4,096 words** matched on the CPU; NVML reported 7.5 GiB; link stayed at 8 GT/s x4 with flat counters throughout compute |
 
 On the passing run, `detach` refused with the control device open and again
