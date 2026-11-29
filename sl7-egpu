@@ -476,6 +476,28 @@ def link(dev):
     return cur, top
 
 
+def link_figures(dev, which):
+    """(speed in GT/s, width) of one end, or None."""
+    try:
+        return (float(get(dev / f'{which}_link_speed').split()[0]),
+                int(get(dev / f'{which}_link_width')))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def link_below_ceiling(dev):
+    """True when the link runs slower than both ends allow. The ceiling is
+    the lower of the card's and the slot's capability: a card that could do
+    more lanes or a higher speed than the slot is not a fault. None when it
+    cannot be told."""
+    now = link_figures(dev, 'current')
+    card = link_figures(dev, 'max')
+    slot = link_figures(dev.resolve().parent, 'max') or card
+    if not (now and card):
+        return None
+    return now[0] < min(card[0], slot[0])
+
+
 def correctable(dev):
     try:
         for line in (dev / 'aer_dev_correctable').read_text().splitlines():
@@ -493,7 +515,7 @@ def link_report(dev):
         if not state:
             continue
         text = f'{what} {state[0]}'
-        if what == 'card' and state[0] != state[1]:
+        if what == 'card' and link_below_ceiling(dev):
             text += f' (the card can do {state[1]})'
         errors = correctable(d)
         if errors is not None:
@@ -1118,10 +1140,9 @@ def detach(args):
         health = link_report(dev)
         if health:
             print(f'    link when released: {health}')
-            state_now = link(dev)
-            if state_now and state_now[0] != state_now[1]:
-                print('    The link is below what the card can do. If it stays there '
-                      'on the next attach, power-cycle the enclosure.')
+            if link_below_ceiling(dev):
+                print('    The link speed is below what the card and slot can do. If it '
+                      'stays there on the next attach, power-cycle the enclosure.')
         was = state.get('pm')
         todo = cleanup(dev.name, state)
         if was and not any('power control' in t for t in todo):

@@ -687,6 +687,24 @@ class NvidiaP4(Case):
         self.assertIn('not visible in /proc', out)
         self.assertTrue(self.t.trusted(self.m.dev()))
 
+    def test_narrower_slot_is_not_a_fault(self):
+        # A card that could do x8 in a x4 slot, at full speed: nothing to report.
+        self.assertEqual(self.attach()[0], 0)
+        (self.m.dev() / 'max_link_width').write_text('8\n')
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.assertIn('link when released: card 8.0 GT/s PCIe x4,', out)
+        self.assertNotIn('power-cycle', out)
+        self.assertNotIn('the card can do', out)
+
+    def test_speed_drop_is_reported(self):
+        self.assertEqual(self.attach()[0], 0)
+        (self.m.dev() / 'current_link_speed').write_text('2.5 GT/s PCIe\n')
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.assertIn('card 2.5 GT/s PCIe x4 (the card can do 8.0 GT/s PCIe x4)', out)
+        self.assertIn('power-cycle the enclosure', out)
+
     def test_keep_tunnel(self):
         self.assertEqual(self.attach()[0], 0)
         code, out = self.m.tool('detach', '--keep-tunnel')

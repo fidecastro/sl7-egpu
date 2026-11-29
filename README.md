@@ -29,7 +29,7 @@ One Python file, standard library only. It needs root for anything but
 
 | Card | Driver | Port | Result |
 |---|---|---|---|
-| Radeon Pro WX 2100 | `amdgpu` | hinge | Offscreen render verified, legacy interrupt and MSI (bench runs on the same kernel attributes) |
+| Radeon Pro WX 2100 | `amdgpu` | hinge, `--msi` | Offscreen render verified with this tool (64 of 64 pixels), audio function left held, clean detach |
 | Tesla P4 | NVIDIA 580.196.11, proprietary | trackpad, `--no-msi` | Checked CUDA transfer with this tool |
 | Tesla P4 | NVIDIA 580.196.11, proprietary | hinge, MSI | Bound and got its MSI with this tool; CUDA not yet run with the tool on this port |
 
@@ -47,7 +47,7 @@ close: [docs/nvidia.md](docs/nvidia.md).
 
     python3 tests/fixtures
 
-55 cases against a simulated sysfs and a stand-in kernel: no hardware, no root.
+57 cases against a simulated sysfs and a stand-in kernel: no hardware, no root.
 
 ## Licence
 
