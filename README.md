@@ -22,7 +22,26 @@ sudo ./sl7-egpu detach
 - `attach` authorises the dock for PCIe, explicitly trusts one GPU endpoint function, binds its driver, and rolls everything back in reverse if any step fails.
 - `detach` refuses while a program still has the card open (DRM graphics or NVIDIA compute/NVML), then withdraws trust, verifies the function is held with bus mastering off, and deauthorises the dock so it is safe to unplug. Any cleanup that could not finish is recorded under `/run/sl7-egpu/` and retried by the next `detach`.
 
-One Python file, standard library only. Root is required for everything except `status`.
+One Python file, standard library only. Root is required for everything except `status` and `docks`.
+
+## Installing & optional auto-attach
+
+```bash
+sudo ./install.sh                  # installs sl7-egpu to /usr/local/bin
+sudo ./install.sh --enable-auto    # optional: udev + systemd hooks for allowlisted dock+card pairs
+```
+
+Automatic attach is **off by default** and requires a root-owned `/etc/sl7-egpu/auto.conf` matching **both** a specific dock and a specific GPU ID (unlisted docks are untouched; a listed dock with a different card is released back to held). **Status:** `install.sh` and `--enable-auto` are tested against fixtures only and have not yet been run on hardware. See [docs/auto.md](docs/auto.md) for setup, systemd sleep/shutdown hooks, and security trade-offs.
+
+---
+
+## Installing, and attaching without typing
+
+```bash
+sudo ./install.sh
+```
+
+puts the command in `/usr/local/bin`. An opt-in automatic mode attaches a card you have listed when a dock you have listed is plugged in, and detaches before sleep and shutdown: see [docs/auto.md](docs/auto.md). It is off by default and has so far only been run against fixtures, not on hardware.
 
 ---
 
