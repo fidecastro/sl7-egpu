@@ -1179,6 +1179,41 @@ class Auto(Case):
         self.assertEqual(self.m.tool('detach')[0], 0)
         self.held_and_quiet()
 
+    def test_stale_record_does_not_touch_another_dock(self):
+        # A dock outside the allowlist is authorised, its functions held. The
+        # record is of a function that left earlier, on the other port.
+        self.config(self.P4.replace(DOCK_ID, 'some-other-dock'))
+        self.authorise()
+        gone = '0001:03:00.0'
+        self.t.STATE.mkdir(exist_ok=True)
+        self.t.save_state(gone, {'driver': None, 'loaded': [], 'reload': [],
+                                 'nodes': [], 'pm': 'auto'})
+        code, out = self.m.tool('auto')
+        self.assertFalse(code, out)
+        self.assertIn(f'Finishing the record of {gone}', out)
+        self.assertFalse((self.t.STATE / (gone + '.json')).exists())
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '1')     # left alone
+        self.assertTrue(self.m.dev().exists())
+        self.assertTrue(self.t.is_held(self.m.dev()))
+        self.assertNotIn('no longer authorised', out)
+        self.assertEqual(self.m.trust_writes, [])
+
+    def test_stale_record_that_cannot_be_finished_stops_auto(self):
+        self.config(self.P4 + 'module-dir = DIR\n')
+        self.assertFalse(self.m.tool('auto')[0])
+        self.m.put(self.m.dock / 'authorized', '0')          # pulled
+        self.m.fail.add('rmmod nvidia')
+        writes = list(self.m.trust_writes)
+        code, out = self.m.tool('auto')
+        self.assertTrue(code)
+        self.assertIn('nvidia is still loaded', out)
+        self.assertIn('nothing new is attached', out)
+        self.assertEqual(self.m.trust_writes, writes)
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '0')
+        self.m.fail.clear()
+        self.assertFalse(self.m.tool('auto')[0])              # then it carries on
+        self.assertEqual(self.t.driver(self.m.dev()), 'nvidia')
+
     def test_docks_prints_the_value_to_list(self):
         self.t.os.geteuid = lambda: 1000                     # no root needed
         code, out = self.m.tool('docks')

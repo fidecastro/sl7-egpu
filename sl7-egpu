@@ -1320,8 +1320,17 @@ def auto():
     if gone and gone == recorded():
         # The cable was pulled without a detach: the functions are gone and
         # only the host-side work is left. Finish it, then carry on.
+        # Only those records: a general detach would also deauthorise docks
+        # that have nothing to do with them.
         print(f'Finishing the record of {" ".join(gone)}, which left without a detach.')
-        detach(argparse.Namespace(function=None, force=False, keep_tunnel=False))
+        left = []
+        for old in gone:
+            left += cleanup(old, saved_state(old))
+        if left:
+            for item in left:
+                print(f'  - {item}', file=sys.stderr)
+            die('that clean-up is not finished, so nothing new is attached. '
+                'Fix the cause and run "sudo sl7-egpu detach".')
     if saved_state(HOST) or recorded():
         print('An earlier attach or detach is on record; automatic attach leaves '
               'things as they are. Run "sudo sl7-egpu detach".')
