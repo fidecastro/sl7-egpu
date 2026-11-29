@@ -701,6 +701,14 @@ def withdraw(dev, problems):
                         'leave the dock plugged in')
 
 
+def run_later(steps):
+    """Undo steps that must come after trust is withdrawn. ExitStack runs
+    callbacks last-in first-out, so this is registered before the trust
+    write and filled afterwards."""
+    for action, args in reversed(steps):
+        action(*args)
+
+
 def unwound(journal, problems):
     """Last undo step of a failed attach: say what is left, keep its record."""
     if not problems:
@@ -857,6 +865,10 @@ def attach(args):
             if get(MSI) != want_msi:
                 die(f'trusted_msi would not take {want_msi}; {dev.name} stays held.')
         msi_allowed = get(MSI) == 'Y'
+        # Runs after trust has been withdrawn and the hold checked: a driver
+        # this attach loaded is not unloaded from under a trusted card.
+        after_withdrawal = []
+        undo.callback(run_later, after_withdrawal)
         try:
             put(root_of(dev) / 'trust', trust_as)
         except OSError as e:
@@ -881,7 +893,8 @@ def attach(args):
             fresh = True
             state['loaded'].append(core)
             save_state(dev.name, state)
-            undo.callback(step, problems, f'{core} is still loaded', unload_module, core)
+            after_withdrawal.append(
+                (step, (problems, f'{core} is still loaded', unload_module, core)))
             print(f'Loaded {core} ({" ".join(load_after)}).')
         if profile and driver(dev) != args.driver:
             die(f'{dev.name} ' +

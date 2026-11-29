@@ -54,6 +54,7 @@ class Machine:
         self.dead_config = False      # the PCI command reads all ones
         self.forms = FORMS_0024       # what the trust attribute accepts
         self.trust_writes = []        # what was written to trust
+        self.at_unload = []           # (trusted, driver) at each rmmod nvidia
         sysfs = tmp / 'sys'
         self.router = sysfs / 'devices/platform/soc/15600000.usb4'
         self.root = self.router / '1c28000.pcie'
@@ -289,6 +290,10 @@ class Machine:
 
     def run(self, *cmd):
         cmd = [str(c) for c in cmd]
+        if cmd == ['rmmod', 'nvidia'] and (self.t.PCI / GPU).exists():
+            dev = self.t.PCI / GPU
+            self.at_unload.append((self.t.trusted(dev), self.t.driver(dev),
+                                   self.t.is_held(dev)))
         if ' '.join(cmd[:2]) in self.fail:
             raise RuntimeError(f'{" ".join(cmd[:2])}: failed')
         if cmd[0] == 'modinfo':
@@ -591,6 +596,27 @@ class NvidiaP4(Case):
         code, out = self.attach()
         self.assertNotEqual(code, 0)
         self.assertIn('nvidia reports EnableMSI=0, not 1; trust is being withdrawn', out)
+        # The first unload attempt came after withdrawal and a verified hold.
+        self.assertEqual(self.m.at_unload, [(False, None, True)])
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
+    def test_fresh_core_will_not_unload_after_a_settings_failure(self):
+        real = self.m.params
+        self.m.params = lambda msi: real('0' if msi == '1' else msi)
+        self.m.fail.add('rmmod nvidia')
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.m.at_unload, [(False, None, True)])   # held before the attempt
+        self.assertIn('nvidia is still loaded', out)
+        self.assertIn('undone, but not completely', out)
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '0')
+        self.assertEqual(self.t.get(self.t.MSI), 'N')
+        self.assertIn('nvidia', self.m.modules())                    # owned, still tracked
+        self.assertIn('nvidia', self.t.saved_state(GPU)['loaded'])
+        self.m.fail.clear()
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
         self.assertEqual(self.m.modules(), ['nouveau'])
         self.held_and_quiet()
 
@@ -652,6 +678,7 @@ class NvidiaP4(Case):
         code, out = self.attach()
         self.assertNotEqual(code, 0)
         self.assertIn('nvidia bound, but its setup failed', out)
+        self.assertEqual(self.m.at_unload, [(False, None, True)])
         self.assertEqual(self.m.msi_at_trust, 'Y')       # it did bind
         self.assertEqual(self.m.modules(), ['nouveau'])
         self.held_and_quiet()
