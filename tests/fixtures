@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""Fixture tests for scripts/sl7-egpu. No hardware, no root.
+
+Each case builds a small sysfs, procfs and /dev tree in a temporary directory
+and stands in for the kernel: writes to trust, distrust and authorized, and
+the module commands, change that tree the way the driver would. What is not
+covered here, because it needs root and real devices: mknod, the flock, and
+everything the real kernel and the real NVIDIA driver do.
+
+    tests/sl7-egpu-fixtures [-v]
+"""
+import contextlib
+import errno
+import importlib.machinery
+import importlib.util
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parent.parent / 'scripts' / 'sl7-egpu'
+ROOT_PORT, UP, DOWN = '0000:00:00.0', '0000:01:00.0', '0000:02:01.0'
+GPU, AUDIO, OTHER = '0000:03:00.0', '0000:03:00.1', '0004:01:00.0'
+# Which vendor each driver's ID table claims.
+CLAIMS = {'nouveau': '10de', 'nvidia': '10de', 'amdgpu': '1002'}
+
+
+def load_tool():
+    sys.dont_write_bytecode = True     # no cache file beside the script
+    loader = importlib.machinery.SourceFileLoader('sl7_egpu', str(TOOL))
+    spec = importlib.util.spec_from_loader('sl7_egpu', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class Machine:
+    """The laptop with one dock, as the tool sees it."""
+
+    def __init__(self, tmp, card):
+        self.t = load_tool()
+        self.card = card              # (vendor, device, class)
+        self.log = []                 # module commands, in order
+        self.msi_at_trust = None
+        self.fail = set()             # commands that fail, e.g. 'insmod nvidia'
+        self.on_settle = None         # what udev does while the tool waits
+        self.on_trust = None
+        self.registered = []          # PCI drivers, in registration order
+        sysfs = tmp / 'sys'
+        self.router = sysfs / 'devices/platform/soc/15600000.usb4'
+        self.root = self.router / '1c28000.pcie'
+        self.dock = self.router / 'domain0/0-0/0-2'
+        params = sysfs / 'module/pcie_qcom_usb4/parameters'
+        t = self.t
+        t.TB, t.PCI = sysfs / 'bus/thunderbolt/devices', sysfs / 'bus/pci/devices'
+        t.DRIVERS, t.ROOTS = sysfs / 'bus/pci/drivers', sysfs / 'bus/platform/drivers/qcom-pcie-usb4'
+        t.POLICY, t.MSI = params / 'allow_uncontained', params / 'trusted_msi'
+        t.MODULES, t.DRM = sysfs / 'module', sysfs / 'class/drm'
+        t.PROC, t.DEV, t.STATE = tmp / 'proc', tmp / 'dev', tmp / 'run'
+        for d in (t.TB, t.PCI, t.DRIVERS, t.ROOTS, params, t.DRM, t.PROC, t.DEV, self.dock):
+            d.mkdir(parents=True)
+        t.POLICY.write_text('N\n')
+        t.MSI.write_text('N\n')
+        (self.dock / 'authorized').write_text('0\n')
+        (self.dock / 'device_name').write_text('TBT5\n')
+        (t.TB / '0-2').symlink_to(self.dock)
+        (t.PROC / 'devices').write_text('Character devices:\n  1 mem\n\nBlock devices:\n259 blkext\n')
+        self.real_put = t.put
+        t.put, t.run = self.put, self.run
+        t.make_node, t.remove_nodes = self.make_node, self.remove_nodes
+        t.char_dev = self.char_dev
+        t.wait_for = lambda predicate, seconds: predicate()
+        t.os.geteuid = lambda: 0
+
+    # -- the tree ------------------------------------------------------------
+
+    def path(self, bdf):
+        chain = [ROOT_PORT, UP, DOWN]
+        base = self.root / 'pci0000:00'
+        if bdf in chain:
+            return base.joinpath(*chain[:chain.index(bdf) + 1])
+        return base.joinpath(*chain, bdf)
+
+    def add(self, bdf, vendor, device, cls):
+        d = self.path(bdf)
+        (d / 'power').mkdir(parents=True)
+        for name, value in (('vendor', '0x' + vendor), ('device', '0x' + device),
+                            ('class', cls), ('driver_override', self.t.HOLD),
+                            ('modalias', f'pci:v{vendor}d{device}'),
+                            ('power/control', 'auto'),
+                            ('current_link_speed', '8.0 GT/s PCIe'), ('current_link_width', '4'),
+                            ('max_link_speed', '8.0 GT/s PCIe'), ('max_link_width', '4'),
+                            ('aer_dev_correctable', 'RxErr 0\nTOTAL_ERR_COR 0')):
+            (d / name).write_text(value + '\n')
+        (d / 'config').write_bytes(bytes(8))
+        (self.t.PCI / bdf).symlink_to(d)
+
+    def enumerate(self):
+        for attr in ('trust', 'distrust', 'trusted'):
+            (self.root / attr).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / attr).write_text('')
+        (self.t.ROOTS / '1c28000.pcie').symlink_to(self.root)
+        for bdf in (ROOT_PORT, UP, DOWN):
+            self.add(bdf, '8086', '5786', '0x060400')
+        self.add(GPU, *self.card)
+        if self.card[0] == '1002':
+            self.add(AUDIO, '1002', 'aae0', '0x040300')
+
+    def retire(self):
+        for link in list(self.t.PCI.iterdir()) + list(self.t.ROOTS.iterdir()):
+            if self.root in link.resolve().parents or link.resolve() == self.root:
+                link.unlink()
+
+    def dev(self, bdf=GPU):
+        return self.t.PCI / bdf
+
+    def master(self, dev, on):
+        cfg = bytearray((dev / 'config').read_bytes())
+        cfg[4] = 4 if on else 0
+        (dev / 'config').write_bytes(bytes(cfg))
+
+    # -- the kernel ------------------------------------------------------------
+
+    def put(self, path, value):
+        t = self.t
+        if path.resolve() == (self.dock / 'authorized').resolve():
+            self.real_put(path, value)
+            if value == '1' and t.get(t.POLICY) == 'Y':
+                self.enumerate()
+            elif value == '0':
+                self.retire()
+        elif path.name == 'trust':
+            dev = t.PCI / value
+            if self.on_trust:
+                self.on_trust()
+            self.msi_at_trust = t.get(t.MSI)
+            vendor = t.get(dev / 'vendor')[2:]
+            match = [d for d in self.registered if CLAIMS.get(d) == vendor]
+            if not match:
+                raise OSError(errno.ENODEV, 'No such device')
+            (dev / 'driver').symlink_to(t.DRIVERS / match[0])
+            (t.DRIVERS / match[0] / value).symlink_to(dev)
+            self.real_put(dev / 'driver_override', '')
+            self.master(dev, True)
+            (self.root / 'trusted').write_text(value + '\n')
+            if match[0] == 'amdgpu':
+                for name, minor in (('card1', 1), ('renderD129', 129)):
+                    (t.DRM / name).mkdir()
+                    (t.DRM / name / 'device').symlink_to(dev.resolve())
+                    (t.DRM / name / 'dev').write_text(f'226:{minor}\n')
+        elif path.name == 'distrust':
+            dev = t.PCI / value
+            drv = t.driver(dev)
+            if drv:
+                (dev / 'driver').unlink()
+                (t.DRIVERS / drv / value).unlink()
+            for node in list(t.DRM.iterdir()):
+                (node / 'device').unlink()
+                (node / 'dev').unlink()
+                node.rmdir()
+            self.master(dev, False)
+            self.real_put(dev / 'driver_override', t.HOLD)
+            (self.root / 'trusted').write_text('')
+        else:
+            self.real_put(path, value)
+
+    def register(self, module, extra_devices=()):
+        t = self.t
+        name = module.replace('-', '_')
+        (t.MODULES / name / 'holders').mkdir(parents=True)
+        (t.MODULES / name / 'refcnt').write_text('0\n')
+        table = (t.PROC / 'devices').read_text()
+        if name == 'nvidia_uvm':
+            (t.MODULES / 'nvidia/holders/nvidia_uvm').mkdir()
+            (t.MODULES / 'nvidia/refcnt').write_text('1\n')
+            table = table.replace('\nBlock', '510 nvidia-uvm\n\nBlock')
+        else:
+            (t.DRIVERS / name).mkdir()
+            (t.MODULES / name / 'drivers').mkdir()
+            (t.MODULES / name / 'drivers' / ('pci:' + name)).symlink_to(t.DRIVERS / name)
+            self.registered.append(name)
+            for bdf in extra_devices:
+                (t.DRIVERS / name / bdf).mkdir()
+            if name == 'nvidia':
+                table = table.replace('\nBlock', '195 nvidia\n195 nvidiactl\n\nBlock')
+        (t.PROC / 'devices').write_text(table)
+
+    def unregister(self, name):
+        t = self.t
+        mod = t.MODULES / name
+        if not mod.is_dir():
+            raise RuntimeError(f'rmmod {name}: not loaded')
+        if int(t.get(mod / 'refcnt')) > 0 or t.module_devices(name):
+            raise RuntimeError(f'rmmod {name}: Module {name} is in use')
+        table = (t.PROC / 'devices').read_text()
+        if name == 'nvidia_uvm':
+            (t.MODULES / 'nvidia/holders/nvidia_uvm').rmdir()
+            (t.MODULES / 'nvidia/refcnt').write_text('0\n')
+            table = table.replace('510 nvidia-uvm\n', '')
+        else:
+            (mod / 'drivers' / ('pci:' + name)).unlink()
+            (mod / 'drivers').rmdir()
+            (t.DRIVERS / name).rmdir()
+            self.registered.remove(name)
+            table = table.replace('195 nvidia\n195 nvidiactl\n', '')
+        (t.PROC / 'devices').write_text(table)
+        (mod / 'holders').rmdir()
+        (mod / 'refcnt').unlink()
+        mod.rmdir()
+
+    def run(self, *cmd):
+        cmd = [str(c) for c in cmd]
+        if cmd[:2] == ['modprobe', '-R']:
+            vendor = cmd[2][5:9]
+            return '\n'.join(d for d, v in CLAIMS.items() if v == vendor and d != 'nvidia')
+        if cmd[0] == 'udevadm':
+            if self.on_settle:
+                self.on_settle()
+            return ''
+        name = Path(cmd[1]).name.split('.')[0]
+        key = f'{cmd[0]} {name}'
+        self.log.append(' '.join([cmd[0], name] + cmd[2:]))
+        if key in self.fail:
+            raise RuntimeError(f'{key}: failed')
+        loaded = (self.t.MODULES / name.replace('-', '_')).is_dir()
+        if cmd[0] == 'insmod' and loaded:
+            raise RuntimeError(f'{key}: File exists')
+        if cmd[0] in ('modprobe', 'insmod'):
+            if not loaded:
+                self.register(name)
+        elif cmd[0] == 'rmmod':
+            self.unregister(name)
+        return ''
+
+    def make_node(self, name, major, minor, gid):
+        path = self.t.DEV / name
+        if path.exists():
+            return None
+        path.write_text(f'{major}:{minor} gid={gid}\n')
+        return [str(path), 0, 0]
+
+    def remove_nodes(self, records):
+        for path, _, _ in records:
+            Path(path).unlink(missing_ok=True)
+
+    def char_dev(self, fd):
+        try:
+            major, minor = fd.read_text().split(':')
+            return int(major), int(minor)
+        except (OSError, ValueError):
+            return None
+
+    def process(self, pid, comm, *devices):
+        p = self.t.PROC / str(pid)
+        (p / 'fd').mkdir(parents=True)
+        (p / 'comm').write_text(comm + '\n')
+        for n, dev in enumerate(devices):
+            (p / 'fd' / str(n + 3)).write_text(dev)
+
+    def exit(self, pid):
+        p = self.t.PROC / str(pid)
+        for f in list((p / 'fd').iterdir()) + [p / 'comm']:
+            f.unlink()
+        (p / 'fd').rmdir()
+        p.rmdir()
+
+    # -- running the tool ----------------------------------------------------
+
+    def tool(self, *argv):
+        out = io.StringIO()
+        code = 0
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                self.t.main(list(argv))
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue() + (code if isinstance(code, str) else '')
+
+    def modules(self):
+        return sorted(p.name for p in self.t.MODULES.iterdir() if p.name != 'pcie_qcom_usb4')
+
+    def nodes(self):
+        return sorted(p.name for p in self.t.DEV.iterdir())
+
+
+class Case(unittest.TestCase):
+    card = ('10de', '1bb3', '0x030200')
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.m = Machine(Path(self.tmp.name), self.card)
+        self.t = self.m.t
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def held_and_quiet(self):
+        """The state every failed or finished run must leave."""
+        self.assertEqual(self.t.get(self.t.POLICY), 'N')
+        self.assertEqual(self.t.get(self.t.MSI), 'N')
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '0')
+        self.assertEqual(self.t.roots(), [])
+        self.assertEqual(self.m.nodes(), [])
+        self.assertEqual([p.name for p in self.t.STATE.iterdir() if p.name != 'lock'], [])
+
+
+class NvidiaP4(Case):
+    def attach(self, *extra):
+        return self.m.tool('attach', '--driver', 'nvidia', '--module-dir', self.tmp.name, *extra)
+
+    def setUp(self):
+        super().setUp()
+        for name in ('nvidia.ko', 'nvidia-uvm.ko'):
+            (Path(self.tmp.name) / name).write_text('')
+        # udev loads Nouveau when the held card appears.
+        self.m.on_settle = lambda: 'nouveau' in self.m.registered or self.m.register('nouveau')
+
+    def test_attach_use_detach(self):
+        code, out = self.attach()
+        self.assertEqual(code, 0, out)
+        dev = self.m.dev()
+        self.assertEqual(self.t.driver(dev), 'nvidia')
+        self.assertTrue(self.t.trusted(dev) and self.t.master(dev))
+        self.assertEqual(self.m.msi_at_trust, 'Y')
+        self.assertEqual(self.t.get(self.t.MSI), 'N')
+        self.assertEqual(self.t.get(self.t.POLICY), 'N')
+        self.assertEqual(self.m.modules(), ['nvidia', 'nvidia_uvm'])
+        self.assertEqual(self.m.log, [
+            'rmmod nouveau',
+            'insmod nvidia NVreg_ModifyDeviceFiles=0 NVreg_EnableMSI=1',
+            'insmod nvidia-uvm'])
+        self.assertEqual(self.m.nodes(), ['nvidia-uvm', 'nvidia-uvm-tools', 'nvidia0', 'nvidiactl'])
+        self.assertEqual(self.t.get(dev / 'power/control'), 'on')
+        self.assertIn('nvidia clients: nobody', out)
+        self.assertIn('has not been opened', out)
+
+        # A compute client with no DRM node: detach refuses, nothing changes.
+        self.m.process(4242, 'python3', '195:255', '195:0', '510:0')
+        (self.t.MODULES / 'nvidia_uvm/refcnt').write_text('1\n')
+        code, out = self.m.tool('detach')
+        self.assertNotEqual(code, 0)
+        self.assertIn('in use by nvidia clients: python3 (4242)', out)
+        self.assertTrue(self.t.trusted(dev) and self.t.driver(dev) == 'nvidia')
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '1')
+
+        # The client exits: an ordinary detach, no --force.
+        self.m.exit(4242)
+        (self.t.MODULES / 'nvidia_uvm/refcnt').write_text('0\n')
+        self.m.log.clear()
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.log, ['rmmod nvidia_uvm', 'rmmod nvidia', 'modprobe nouveau'])
+        self.assertIn('held again: no driver, bus mastering off, runtime power control back to auto', out)
+        self.assertIn('link when released: card 8.0 GT/s PCIe x4', out)
+        self.assertIn('The dock can be unplugged.', out)
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
+    def test_client_not_visible_in_proc(self):
+        self.assertEqual(self.attach()[0], 0)
+        (self.t.MODULES / 'nvidia_uvm/refcnt').write_text('1\n')
+        code, out = self.m.tool('detach')
+        self.assertNotEqual(code, 0)
+        self.assertIn('not visible in /proc', out)
+        self.assertTrue(self.t.trusted(self.m.dev()))
+
+    def test_keep_tunnel(self):
+        self.assertEqual(self.attach()[0], 0)
+        code, out = self.m.tool('detach', '--keep-tunnel')
+        self.assertEqual(code, 0, out)
+        self.assertTrue(self.t.is_held(self.m.dev()))
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '1')
+        self.assertIn('stays authorised', out)
+
+    def test_no_msi_and_options(self):
+        code, out = self.attach('--no-msi', '--no-uvm', '--option', 'NVreg_EnablePCIeGen3=1')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.msi_at_trust, 'N')
+        self.assertIn('insmod nvidia NVreg_ModifyDeviceFiles=0 NVreg_EnableMSI=0 NVreg_EnablePCIeGen3=1',
+                      self.m.log)
+        self.assertEqual(self.m.modules(), ['nvidia'])
+        self.assertEqual(self.m.nodes(), ['nvidia0', 'nvidiactl'])
+
+    def test_driver_unavailable(self):
+        self.m.fail.add('insmod nvidia')
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('the nvidia driver is not available', out)
+        self.assertIsNone(self.m.msi_at_trust)          # trust was never asked for
+        self.assertEqual(self.m.modules(), ['nouveau'])  # loaded again
+        self.held_and_quiet()
+
+    def test_competing_driver_in_use(self):
+        # Nouveau drives another card: it may not be unloaded.
+        self.m.on_settle = None
+        self.m.register('nouveau', extra_devices=[OTHER])
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('nouveau would also claim 0000:03:00.0 and is in use by ' + OTHER, out)
+        self.assertEqual(self.m.log, [])
+        self.assertIsNone(self.m.msi_at_trust)
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
+    def test_competitor_returns_before_trust(self):
+        # Something loads Nouveau again after it was unloaded.
+        real = self.m.register
+
+        def register(name, extra_devices=()):
+            real(name, extra_devices)
+            if name == 'nvidia':
+                real('nouveau')
+        self.m.register = register
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('nouveau loaded again before trust', out)
+        self.assertIsNone(self.m.msi_at_trust)
+        self.assertNotIn('nvidia', self.m.modules())
+        self.held_and_quiet()
+
+    def test_wrong_driver_binds(self):
+        # The last line of defence: the kernel bound something else.
+        self.m.on_trust = lambda: self.m.registered.insert(0, 'amdgpu') or \
+            CLAIMS.__setitem__('amdgpu', '10de')
+        self.addCleanup(CLAIMS.__setitem__, 'amdgpu', '1002')
+        (self.t.DRIVERS / 'amdgpu').mkdir()
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('was claimed by amdgpu, not nvidia', out)
+        self.assertTrue(not self.m.dev().exists() or self.t.is_held(self.m.dev()))
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '0')
+        self.assertEqual(self.t.get(self.t.MSI), 'N')
+
+    def test_rollback_after_bind(self):
+        self.m.fail.add('insmod nvidia-uvm')
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('nvidia bound, but its setup failed', out)
+        self.assertEqual(self.m.msi_at_trust, 'Y')       # it did bind
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
+    def test_trust_refused(self):
+        def refuse():
+            raise OSError(errno.EBUSY, 'Device or resource busy')
+        self.m.on_trust = refuse
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('got no driver (Device or resource busy)', out)
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
+    def test_unverified_card(self):
+        self.m.card = ('10de', '1e87', '0x030000')
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('has only been run with Tesla P4 (10de:1bb3)', out)
+        self.assertEqual(self.m.log, [])
+        self.held_and_quiet()
+
+    def test_dock_alone_grants_nothing(self):
+        code, out = self.m.tool('status')
+        self.assertEqual(code, 0)
+        self.assertIn('Dock 0-2 (TBT5) is not authorised.', out)
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '0')
+        self.assertEqual(self.m.log, [])
+
+
+class Radeon(Case):
+    card = ('1002', '6995', '0x030000')
+
+    def setUp(self):
+        super().setUp()
+        self.m.register('amdgpu')
+
+    def test_attach_detach(self):
+        code, out = self.m.tool('attach')
+        self.assertEqual(code, 0, out)
+        dev = self.m.dev()
+        self.assertEqual(self.t.driver(dev), 'amdgpu')
+        self.assertEqual(self.m.msi_at_trust, 'N')       # the host's setting, untouched
+        self.assertTrue(self.t.is_held(self.m.dev(AUDIO)))
+        self.assertIn('DRM nodes: card1 renderD129', out)
+        self.assertEqual(self.m.log, [])                  # no module handling on this path
+
+        self.m.process(900, 'Hyprland', '226:1')
+        code, out = self.m.tool('detach')
+        self.assertNotEqual(code, 0)
+        self.assertIn('open by: Hyprland (900)', out)
+        self.assertTrue(self.t.trusted(dev))
+
+        self.m.exit(900)
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.assertIn('The dock can be unplugged.', out)
+        self.assertEqual(self.m.modules(), ['amdgpu'])
+        self.held_and_quiet()
+
+    def test_msi_for_one_trust(self):
+        code, out = self.m.tool('attach', '--msi')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.msi_at_trust, 'Y')
+        self.assertEqual(self.t.get(self.t.MSI), 'N')
+
+    def test_no_driver(self):
+        self.m.unregister('amdgpu')
+        code, out = self.m.tool('attach')
+        self.assertNotEqual(code, 0)
+        self.assertIn('got no driver', out)
+        self.held_and_quiet()
+
+    def test_profile_flags_need_a_driver(self):
+        code, out = self.m.tool('attach', '--no-uvm')
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.m.msi_at_trust, None)
+
+
+if __name__ == '__main__':
+    unittest.main()
