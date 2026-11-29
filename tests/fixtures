@@ -56,6 +56,7 @@ class Machine:
         self.refuse = set()           # (file name, value) writes that fail
         self.probe_fails = False      # the driver's probe returns an error
         self.dead_config = False      # the PCI command reads all ones
+        self.aer = True               # the root port has error reporting
         self.forms = FORMS_0024       # what the trust attribute accepts
         self.trust_writes = []        # what was written to trust
         self.at_unload = []           # (trusted, driver) at each rmmod nvidia
@@ -113,7 +114,14 @@ class Machine:
                             ('max_link_speed', '8.0 GT/s PCIe'), ('max_link_width', '4'),
                             ('aer_dev_correctable', 'RxErr 0\nTOTAL_ERR_COR 0')):
             (d / name).write_text(value + '\n')
-        (d / 'config').write_bytes(bytes(8))
+        config = bytearray(8)
+        if bdf == ROOT_PORT and self.aer:
+            # An Advanced Error Reporting capability at 0x100, with all three
+            # root error interrupts enabled, as the kernel leaves it.
+            config = bytearray(0x200)
+            config[0x100:0x104] = (0x0001 | 2 << 16).to_bytes(4, 'little')
+            config[0x12c:0x130] = (7).to_bytes(4, 'little')
+        (d / 'config').write_bytes(bytes(config))
         (self.t.PCI / bdf).symlink_to(d)
 
     def enumerate(self):
@@ -704,6 +712,27 @@ class NvidiaP4(Case):
         self.assertNotEqual(code, 0)
         self.assertIn('not visible in /proc', out)
         self.assertTrue(self.t.trusted(self.m.dev()))
+
+    def root_command(self):
+        config = (self.m.path(ROOT_PORT) / 'config').read_bytes()
+        return int.from_bytes(config[0x12c:0x130], 'little')
+
+    def test_corrected_error_interrupt_is_turned_off(self):
+        self.authorise()
+        self.assertEqual(self.root_command(), 7)
+        code, out = self.attach()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.root_command(), 6)     # the other two stay on
+        self.assertIn('no longer raise an interrupt', out)
+        self.assertIn('are not counted', self.m.tool('status')[1])
+
+    def test_root_port_without_error_reporting(self):
+        self.m.aer = False
+        self.authorise()
+        code, out = self.attach()
+        self.assertEqual(code, 0)
+        self.assertIn('shows no error-reporting control', out)
+        self.assertIn('bound to nvidia', out)
 
     def test_narrower_slot_is_not_a_fault(self):
         # A card that could do x8 in a x4 slot, at full speed: nothing to report.

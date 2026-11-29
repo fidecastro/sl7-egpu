@@ -544,7 +544,85 @@ def link_report(dev):
         if errors is not None:
             text += f', {errors} corrected errors'
         lines.append(text)
+    if lines and corrected_interrupt(dev) is False:
+        lines.append('corrected errors are not counted (their interrupt is off)')
     return '; '.join(lines)
+
+
+# --- Corrected-error interrupts ---------------------------------------------
+#
+# A link that retries, as the Tesla P4's does whenever its driver lets it idle
+# at 2.5 GT/s, reports every retry to the root port, and the root port raises
+# an interrupt for each: tens of thousands a second on the one CPU that serves
+# most of the machine's interrupts. The retries themselves are harmless, the
+# hardware has already corrected them. So the root port of a tunnel is told
+# not to interrupt for corrected errors. Uncorrected errors still do.
+
+def root_port(dev):
+    """The root port above a function below a tunnelled root, or None."""
+    ports = [p for p in dev.resolve().parents if re.fullmatch(BDF, p.name)]
+    return ports[-1] if ports else None
+
+
+def root_error_command(port):
+    """Where the port's Root Error Command register is, and its value; None
+    when the port has no Advanced Error Reporting or it cannot be read (the
+    extended configuration space needs root)."""
+    try:
+        with (port / 'config').open('rb') as f:
+            at = 0x100
+            for _ in range(64):
+                f.seek(at)
+                head = int.from_bytes(f.read(4).ljust(4, b'\0'), 'little')
+                if head in (0, 0xffffffff):
+                    return None
+                if head & 0xffff == 0x0001:
+                    f.seek(at + 0x2c)
+                    value = f.read(4)
+                    if len(value) != 4 or value == b'\xff' * 4:
+                        return None
+                    return at + 0x2c, int.from_bytes(value, 'little')
+                at = head >> 20
+                if at < 0x100:
+                    return None
+    except OSError:
+        pass
+    return None
+
+
+def corrected_interrupt(dev):
+    """Whether the root port above dev interrupts for corrected errors; None
+    when that cannot be told."""
+    port = root_port(dev)
+    found = port and root_error_command(port)
+    return bool(found[1] & 1) if found else None
+
+
+def quiet_corrected(dev):
+    """Turn the corrected-error interrupt of dev's root port off. It stays off
+    while the tunnel lasts; a new tunnel starts with it on."""
+    port = root_port(dev)
+    found = port and root_error_command(port)
+    if not found:
+        warn(f'the root port above {dev.name} shows no error-reporting control: a link '
+             'that retries can flood the machine with interrupts. If it turns sluggish '
+             'after a program first uses the card, run "sl7-egpu detach".')
+        return
+    at, value = found
+    if not value & 1:
+        return
+    try:
+        with (port / 'config').open('r+b') as f:
+            f.seek(at)
+            f.write((value & ~1).to_bytes(4, 'little'))
+    except OSError as e:
+        warn(f'could not turn off the corrected-error interrupt of {port.name} '
+             f'({e.strerror or e}).')
+        return
+    if corrected_interrupt(dev) is False:
+        print(f'Corrected link errors below {port.name} no longer raise an interrupt.')
+    else:
+        warn(f'{port.name} did not keep the corrected-error interrupt off.')
 
 
 # --- status -----------------------------------------------------------------
@@ -938,6 +1016,8 @@ def attach(args):
         after_withdrawal = []
         withdrawal = {'done': True}
         undo.callback(run_later, after_withdrawal, withdrawal, problems)
+        # Before any driver can make the link retry.
+        quiet_corrected(dev)
         try:
             put(root_of(dev) / 'trust', trust_as)
         except OSError as e:

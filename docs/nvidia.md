@@ -160,6 +160,20 @@ this tool or by the kernel driver.
 - A link that stays low is recovered by power-cycling the enclosure. `status`
   and `detach` print the speed and the corrected-error count of the card and
   of the slot.
+- The link also drops to 2.5 GT/s when the card sits idle, with a program
+  still holding it open: seen about 5 to 10 s after the last activity, and it
+  was back at 8 GT/s while the next program used the card.
+- At 2.5 GT/s the card reports corrected replay errors continuously. Each one
+  used to raise an interrupt at the root port: about 7,000 a second after a
+  close, 40,000 a second on a link that had stayed low, all on the CPU that
+  serves most of the laptop's interrupts. The laptop turned sluggish, the
+  trackpad stalled, and the video decoder hung in its power-down until the
+  card was detached. `attach` now turns the root port's corrected-error
+  interrupt off before it trusts the card (measured: 40,763 a second before,
+  0 after, through two opens). The errors still happen and are still
+  corrected by the hardware; the kernel no longer counts them, and `status`
+  says so. Uncorrected errors still interrupt. The setting lasts as long as
+  the tunnel: a newly authorised dock starts with the interrupt on.
 
 ## Bench settings, for reproduction only
 
