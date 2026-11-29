@@ -24,6 +24,7 @@ dock never grants trust: only an explicit attach does.
 """
 import argparse
 import contextlib
+import errno
 import fcntl
 import grp
 import json
@@ -586,8 +587,42 @@ def forget_state(name):
         (STATE / (name + suffix)).unlink(missing_ok=True)
 
 
+HOST = 'host'
+
+
+def remember_policy(path, value):
+    """Record a host switch's value before it is changed."""
+    record = saved_state(HOST)
+    record.setdefault(path.name, value)
+    save_state(HOST, record)
+
+
+def settle_policies():
+    """Put back every recorded host switch and check it. Returns what could
+    not be put back; that stays recorded."""
+    record = saved_state(HOST)
+    left = []
+    for path in (POLICY, MSI):
+        if path.name in record:
+            if quietly(restore_policy, path, record[path.name]):
+                del record[path.name]
+            else:
+                left.append(f'{path.name} is not back at {record[path.name]}')
+    if record:
+        save_state(HOST, record)
+    else:
+        forget_state(HOST)
+    return left
+
+
 def deauthorise_if_unused(dock, problems):
     if any(trusted(d) for d in functions()):
+        return
+    unsure = [d.name for d in functions() if not is_held(d)]
+    if unsure:
+        # Keep the functions visible so that the operator can look and retry.
+        problems.append(f'dock {dock.name} is left authorised: '
+                        f'{" ".join(unsure)} not verified held')
         return
     if get(dock / 'authorized') == '1':
         if quietly(put, dock / 'authorized', '0'):
@@ -611,7 +646,7 @@ def authorise_dock(name, undo, problems):
     dock = waiting[0]
     print(f'Authorising {dock.name} ({get(dock / "device_name")}) for PCIe; '
           'everything behind it starts held.')
-    policy = get(POLICY)
+    remember_policy(POLICY, get(POLICY))
     put(POLICY, 'Y')
     try:
         put(dock / 'authorized', '1')
@@ -625,9 +660,16 @@ def authorise_dock(name, undo, problems):
         if not appeared:
             die(f'{name or "no graphics function"} did not appear behind the dock')
     finally:
-        policy_back(POLICY, policy, problems)
-    if problems:
+        left = settle_policies()
+    if left:
+        problems.extend(left)
         die('the admission switch could not be put back; undoing the attach')
+
+
+def names_driver(root):
+    """Whether this kernel's trust attribute takes "<function> <driver>"."""
+    forms = root / 'trust_forms'
+    return forms.exists() and 'function driver' in forms.read_text().splitlines()
 
 
 def distrust(dev):
@@ -680,6 +722,9 @@ def attach(args):
     else:
         want_msi = 'Y' if args.msi else 'N' if args.no_msi else None
 
+    if saved_state(HOST):
+        die('an earlier run could not put a host switch back; '
+            'run "sudo sl7-egpu detach" first')
     problems = []
     journal = {}
     with contextlib.ExitStack() as undo:
@@ -714,12 +759,20 @@ def attach(args):
                 if key == profile['msi_option'] and value != setting:
                     die(f'--option {opt} contradicts {"--no-msi" if args.no_msi else "MSI"}; '
                         'nothing was changed')
-            try:
-                # Let udev finish loading whatever the new device asked for.
-                run('udevadm', 'settle', '--timeout=10')
-                state['reload'] = clear_competitors(dev, core)
-            except RuntimeError as e:
-                die(f'cannot tell which drivers would claim {dev.name} ({e}); it stays held.')
+            named = names_driver(root_of(dev))
+            if named:
+                print(f'The kernel binds {args.driver} and nothing else to {dev.name}; '
+                      'other drivers are left as they are.')
+            else:
+                print('This kernel cannot name the driver at trust. Clearing the other '
+                      'candidates first; one that registers in between could still bind.')
+                try:
+                    # Let udev finish loading whatever the new device asked for.
+                    run('udevadm', 'settle', '--timeout=10')
+                    state['reload'] = clear_competitors(dev, core)
+                except RuntimeError as e:
+                    die(f'cannot tell which drivers would claim {dev.name} ({e}); '
+                        'it stays held.')
             save_state(dev.name, state)
             for mod in state['reload']:
                 undo.callback(step, problems, f'{mod} was not loaded again',
@@ -738,8 +791,9 @@ def attach(args):
                 undo.callback(step, problems, f'{core} is still loaded', unload_module, core)
                 print(f'Loaded {core} ({" ".join(options)}).')
                 seen = module_setting(profile, profile['msi_setting'])
-                if seen is not None and seen != setting:
-                    die(f'{core} reports {profile["msi_setting"]}={seen}, not {setting}; '
+                if seen != setting:
+                    die(f'{core} reports {profile["msi_setting"]}='
+                        f'{seen if seen is not None else "(unreadable)"}, not {setting}; '
                         f'{dev.name} stays held.')
             else:
                 if args.option or module_dir:
@@ -755,8 +809,9 @@ def attach(args):
                 die(f'{dev.name} left the held state while its driver loaded '
                     f'({hold_state(dev)})')
             try:
-                rivals = [n for n in resolve_alias(dev)
-                          if n != core.replace('-', '_') and module_loaded(n)]
+                rivals = [] if named else \
+                    [n for n in resolve_alias(dev)
+                     if n != core.replace('-', '_') and module_loaded(n)]
             except RuntimeError as e:
                 die(f'cannot tell which drivers would claim {dev.name} ({e}); it stays held.')
             if rivals:
@@ -784,11 +839,16 @@ def attach(args):
             if get(MSI) != want_msi:
                 die(f'trusted_msi would not take {want_msi}; {dev.name} stays held.')
         msi_allowed = get(MSI) == 'Y'
+        by_name = bool(profile) and names_driver(root_of(dev))
         try:
-            put(root_of(dev) / 'trust', dev.name)
+            put(root_of(dev) / 'trust',
+                f'{dev.name} {args.driver}' if by_name else dev.name)
         except OSError as e:
-            die(f'{dev.name} got no driver ({e.strerror}); it is held again. '
-                'Is the driver module installed and loaded?')
+            why = {errno.ENOENT: f'no PCI driver called {args.driver} is registered',
+                   errno.ENXIO: f'the {args.driver} driver does not list this card'}
+            die(f'{dev.name} got no driver '
+                f'({why.get(e.errno, e.strerror) if by_name else e.strerror}); '
+                'it is held again. Is the driver module installed and loaded?')
         # From here a failure must take trust back before anything else.
         undo.callback(withdraw, dev, problems)
         if want_msi:
@@ -974,7 +1034,7 @@ def detach(args):
             if reason:
                 die(reason)
 
-    left = []
+    left = settle_policies()
     for dev in targets:
         state = saved_state(dev.name)
         profile = PROFILES.get(state.get('driver') or '')
@@ -1011,11 +1071,14 @@ def detach(args):
                 f'({hold_state(dev)}); leave the dock plugged in')
         print(f'{old}: finishing the clean-up an earlier run left.')
         left += cleanup(old, saved_state(old))
+        r = root_of(dev) if dev.exists() else None
+        if r and r not in affected_roots:
+            affected_roots.append(r)
     if left:
         print('Host clean-up is NOT finished:', file=sys.stderr)
         for item in left:
             print(f'  - {item}', file=sys.stderr)
-        die('the functions above are held, but the dock was left as it is. '
+        die('nothing is trusted, but the dock was left as it is. '
             'Fix the cause and run "sudo sl7-egpu detach" again.')
     if keep_tunnel:
         print('The dock stays authorised (--keep-tunnel). Do not unplug it.')

@@ -49,6 +49,8 @@ class Machine:
         self.registered = []          # PCI drivers, in registration order
         self.refuse = set()           # (file name, value) writes that fail
         self.dead_config = False      # the PCI command reads all ones
+        self.named = False            # the kernel takes "<function> <driver>"
+        self.trust_writes = []        # what was written to trust
         sysfs = tmp / 'sys'
         self.router = sysfs / 'devices/platform/soc/15600000.usb4'
         self.root = self.router / '1c28000.pcie'
@@ -102,6 +104,8 @@ class Machine:
         for attr in ('trust', 'distrust', 'trusted'):
             (self.root / attr).parent.mkdir(parents=True, exist_ok=True)
             (self.root / attr).write_text('')
+        if self.named:
+            (self.root / 'trust_forms').write_text('function\nfunction driver\n')
         (self.t.ROOTS / '1c28000.pcie').symlink_to(self.root)
         for bdf in (ROOT_PORT, UP, DOWN):
             self.add(bdf, '8086', '5786', '0x060400')
@@ -137,17 +141,29 @@ class Machine:
             elif value == '0':
                 self.retire()
         elif path.name == 'trust':
+            self.trust_writes.append(value)
+            value, _, wanted = value.partition(' ')
             dev = t.PCI / value
+            if wanted and not self.named:
+                raise OSError(errno.EINVAL, 'Invalid argument')
             if self.on_trust:
                 self.on_trust()
             self.msi_at_trust = t.get(t.MSI)
             vendor = t.get(dev / 'vendor')[2:]
-            match = [d for d in self.registered if CLAIMS.get(d) == vendor]
+            if wanted:
+                # The named driver or nothing, whatever registered first.
+                if wanted not in self.registered:
+                    raise OSError(errno.ENOENT, 'No such file or directory')
+                if CLAIMS.get(wanted) != vendor:
+                    raise OSError(errno.ENXIO, 'No such device or address')
+                match = [wanted]
+            else:
+                match = [d for d in self.registered if CLAIMS.get(d) == vendor]
             if not match:
                 raise OSError(errno.ENODEV, 'No such device')
             (dev / 'driver').symlink_to(t.DRIVERS / match[0])
             (t.DRIVERS / match[0] / value).symlink_to(dev)
-            self.real_put(dev / 'driver_override', '')
+            self.real_put(dev / 'driver_override', wanted)
             self.master(dev, True)
             (self.root / 'trusted').write_text(value + '\n')
             if match[0] == 'amdgpu':
@@ -217,7 +233,8 @@ class Machine:
             (mod / 'drivers' / ('pci:' + name)).unlink()
             (mod / 'drivers').rmdir()
             (t.DRIVERS / name).rmdir()
-            self.registered.remove(name)
+            if name in self.registered:
+                self.registered.remove(name)
             table = table.replace('195 nvidia\n195 nvidiactl\n', '')
             if name == 'nvidia':
                 self.params(None)
@@ -505,6 +522,76 @@ class NvidiaP4(Case):
         self.assertEqual(code, 0, out)
         self.held_and_quiet()
 
+    def test_dock_stays_while_hold_is_unverified(self):
+        # Trust is withdrawn after a failure, but the command then reads all ones.
+        def after_trust():
+            self.m.refuse.add(('trusted_msi', 'N'))
+            self.m.dead_config = True
+        self.m.on_trust = after_trust
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('is NOT verified held', out)
+        self.assertIn('dock 0-2 is left authorised: 0000:03:00.0 not verified held', out)
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '1')
+        self.assertTrue(self.m.dev().exists())               # still there to look at
+        self.assertFalse(self.t.trusted(self.m.dev()))
+        self.assertTrue((self.t.STATE / (GPU + '.json')).exists())
+        # Still unverified: the retry refuses and keeps everything in view.
+        code, out = self.m.tool('detach')
+        self.assertNotEqual(code, 0)
+        self.assertIn('not verified held', out)
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '1')
+        # The command reads again, the switch can be written: retry finishes.
+        self.m.dead_config = False
+        self.m.master(self.m.dev(), False)
+        self.m.refuse.clear()
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.held_and_quiet()
+
+    def test_admission_switch_not_restored(self):
+        # The failure comes before any function is chosen.
+        self.m.refuse.add(('allow_uncontained', 'N'))
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('allow_uncontained is not back at N', out)
+        self.assertEqual(self.t.get(self.t.POLICY), 'Y')
+        self.assertIsNone(self.m.msi_at_trust)
+        self.assertTrue((self.t.STATE / 'host.json').exists())
+        # No new attach on top of it, and detach does not call this clean.
+        self.assertIn('could not put a host switch back', self.attach()[1])
+        code, out = self.m.tool('detach')
+        self.assertNotEqual(code, 0)
+        self.assertIn('allow_uncontained is not back at N', out)
+        self.assertNotIn('can be unplugged', out)
+        # The cause is fixed: detach restores and verifies it with no root present.
+        self.m.refuse.clear()
+        self.assertEqual(self.t.roots(), [])
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.held_and_quiet()
+
+    def test_targeted_retry_tears_down(self):
+        self.assertEqual(self.attach()[0], 0)
+        self.m.fail.add('rmmod nvidia')
+        self.assertNotEqual(self.m.tool('detach', GPU)[0], 0)
+        self.m.fail.clear()
+        code, out = self.m.tool('detach', GPU)
+        self.assertEqual(code, 0, out)
+        self.assertIn('Dock 0-2 is no longer authorised', out)
+        self.assertIn('The dock can be unplugged.', out)
+        self.held_and_quiet()
+
+    def test_fresh_core_setting_unreadable(self):
+        real = self.m.params
+        self.m.params = lambda msi: real(None)
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('nvidia reports EnableMSI=(unreadable), not 1', out)
+        self.assertIsNone(self.m.msi_at_trust)
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
     # 2. An unreadable PCI command is not a verified hold.
     def test_unreadable_command_is_not_a_hold(self):
         self.assertEqual(self.attach()[0], 0)
@@ -678,6 +765,116 @@ class NvidiaP4(Case):
         self.assertIn('Dock 0-2 (TBT5) is not authorised.', out)
         self.assertEqual(self.t.get(self.m.dock / 'authorized'), '0')
         self.assertEqual(self.m.log, [])
+
+
+class NamedTrust(Case):
+    """A kernel whose trust attribute takes "<function> <driver>"."""
+
+    def setUp(self):
+        super().setUp()
+        self.m.named = True
+        for name in ('nvidia.ko', 'nvidia-uvm.ko'):
+            (Path(self.tmp.name) / name).write_text('')
+
+    def attach(self, *extra):
+        return self.m.tool('attach', '--driver', 'nvidia', '--module-dir', self.tmp.name, *extra)
+
+    def bound_to_nvidia(self, out):
+        self.assertEqual(self.m.trust_writes, [GPU + ' nvidia'])
+        self.assertEqual(self.t.driver(self.m.dev()), 'nvidia')
+        self.assertNotIn('rmmod nouveau', self.m.log)
+        self.assertIn('binds nvidia and nothing else', out)
+
+    def test_rival_registered_first(self):
+        self.m.register('nouveau')
+        code, out = self.attach()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.registered, ['nouveau', 'nvidia'])
+        self.bound_to_nvidia(out)
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.modules(), ['nouveau'])     # never touched
+        self.assertNotIn('modprobe nouveau', self.m.log)
+        self.held_and_quiet()
+
+    def test_rival_registered_second(self):
+        self.m.register('nvidia')
+        self.m.register('nouveau')
+        code, out = self.m.tool('attach', '--driver', 'nvidia')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.registered, ['nvidia', 'nouveau'])
+        self.bound_to_nvidia(out)
+
+    def test_rival_in_use_by_another_card(self):
+        # Refused on a kernel without named trust; fine here.
+        self.m.register('nouveau', extra_devices=[OTHER])
+        code, out = self.attach()
+        self.assertEqual(code, 0, out)
+        self.bound_to_nvidia(out)
+        self.assertEqual(self.t.module_devices('nouveau'), [OTHER])
+
+    def test_rival_loads_just_before_trust(self):
+        self.m.on_trust = lambda: self.m.registered.insert(0, 'nouveau')
+        (self.t.DRIVERS / 'nouveau').mkdir()
+        code, out = self.attach()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.t.driver(self.m.dev()), 'nvidia')
+
+    def test_driver_missing(self):
+        self.m.fail.add('insmod nvidia')
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('the nvidia driver is not available', out)
+        self.assertEqual(self.m.trust_writes, [])
+        self.held_and_quiet()
+
+    def test_driver_unregisters_before_trust(self):
+        self.m.on_trust = lambda: self.m.registered.remove('nvidia')
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('no PCI driver called nvidia is registered', out)
+        self.assertFalse(self.m.dev().exists())              # held, then retired
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '0')
+        self.assertEqual(self.t.get(self.t.MSI), 'N')
+
+    def test_driver_incompatible(self):
+        CLAIMS['nvidia'] = '1002'
+        self.addCleanup(CLAIMS.__setitem__, 'nvidia', '10de')
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('the nvidia driver does not list this card', out)
+        self.assertEqual(self.m.modules(), [])
+        self.held_and_quiet()
+
+    def test_probe_fails(self):
+        def probe():
+            raise OSError(errno.EIO, 'Input/output error')
+        self.m.on_trust = probe
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('got no driver (Input/output error); it is held again', out)
+        self.assertEqual(self.m.modules(), [])
+        self.held_and_quiet()
+
+    def test_function_only_form_still_works(self):
+        # The plain path writes the function alone, as before.
+        self.m.card = ('1002', '6995', '0x030000')
+        self.m.register('amdgpu')
+        code, out = self.m.tool('attach')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.trust_writes, [GPU])
+        self.assertEqual(self.t.driver(self.m.dev()), 'amdgpu')
+        self.assertEqual(self.m.tool('detach')[0], 0)
+        self.held_and_quiet()
+
+    def test_old_kernel_is_said_so(self):
+        self.m.named = False
+        self.m.register('nouveau')
+        code, out = self.attach()
+        self.assertEqual(code, 0, out)
+        self.assertIn('This kernel cannot name the driver at trust', out)
+        self.assertEqual(self.m.trust_writes, [GPU])
+        self.assertIn('rmmod nouveau', self.m.log)
 
 
 class Radeon(Case):
