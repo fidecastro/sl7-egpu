@@ -1,6 +1,6 @@
 # sl7-egpu
 
-**TL;DR:** A working, no-nonsense eGPU switch for a **sovereign yet responsible Surface Laptop 7 owner** running Linux. Retail firmware keeps Linux out of the PCIe IOMMU at EL1, so the kernel USB4 driver won't silently auto-bind whatever random Thunderbolt hardware gets plugged in — and it shouldn't. `sl7-egpu` puts *you* in charge: explicitly trust the one external GPU function you own, bind stock `amdgpu` or proprietary `nvidia` cleanly, block accidental detaches while a render or CUDA client is still running, and return everything safely to inert before you pull the cable. One dependency-free Python file, tested on real AMD and NVIDIA hardware, backed by 70 automated fixture tests.
+**TL;DR:** A working, no-nonsense eGPU switch for a **sovereign yet responsible Surface Laptop 7 owner** running Linux. Retail firmware keeps Linux out of the PCIe IOMMU at EL1, so the kernel USB4 driver won't silently auto-bind whatever random Thunderbolt hardware gets plugged in — and it shouldn't. `sl7-egpu` puts *you* in charge: explicitly trust the one external GPU function you own, bind stock `amdgpu` or proprietary `nvidia` cleanly, block accidental detaches while a render or CUDA client is still running, and return everything safely to inert before you pull the cable. One dependency-free Python file, tested on real AMD and NVIDIA hardware, backed by 75 automated fixture tests.
 
 Attach and detach one external GPU on a Microsoft Surface Laptop 7 15" (`microsoft,romulus15`) running Linux with the USB4 kernel series from [`surface-laptop-7-usb4`](https://github.com/fidecastro/surface-laptop-7-usb4).
 
@@ -65,10 +65,15 @@ For full NVIDIA walkthrough, `--no-msi` guidance, and dock open/close link behav
 python3 tests/fixtures
 ```
 
-70 automated fixture tests against a simulated sysfs and stand-in kernel: no dock, no GPU, no root required.
+75 automated fixture tests against a simulated sysfs and stand-in kernel: no dock, no GPU, no root required.
 
 ---
 
-## Licence
+## Credits & Licence
 
-MIT ([LICENSE](LICENSE)). Bench work done with OpenAI Codex; tool written with Claude Fable 5.2. Every hardware test ran on the author's own laptop.
+- **Claude Fable 5.2** — `sl7-egpu` design, implementation, installer/auto-attach hooks, and fixture suite.
+- **OpenAI Codex** — physical AMD/NVIDIA hardware validation, edge-case testing, and independent fixture verification.
+- **Antigravity / Neon (Google Gemini)** — safety review, cross-repo documentation, and release communications.
+- **Grok** — independent technical review and measurement precision checks.
+
+Every hardware test ran on the author's own laptop. Licensed under MIT ([LICENSE](LICENSE)).
