@@ -86,13 +86,14 @@ is pulled. If it happens anyway:
 
 ## Limits
 
-- A freshly plugged dock often drops off the bus about 0.2 s after it
-  appears and returns about 0.7 s later, once, twice or three times before it
-  stays (6 of 13 fresh plugs in one session, on both ports, whether or not
-  anything was authorised). This
-  is in the link bring-up, not in this tool, and its cause is not known yet.
-  The automatic attach waits 0.6 s before touching a new dock and lets the
-  dock's return start it again, so the only effect is a short delay.
+- On a kernel without patch 0025 of the driver series, a freshly plugged dock
+  often drops off the bus about 0.2 s after it appears and returns about
+  0.7 s later, once, twice or three times before it stays (about 4 fresh
+  plugs in 10, on both ports). The cause was the Thunderbolt core's retimer
+  scan on the laptop's own port; with patch 0025, 20 fresh plugs in a row
+  held. The automatic attach still waits 0.6 s before touching a new dock
+  and lets a dock's return start it again, so on either kernel the only
+  effect is a short delay.
 - Whether the plug event fires again after wake has not been checked on
   hardware. If it does not, `sudo sl7-egpu auto` after wake attaches.
 - If the card's link comes up degraded, the attach may fail; power-cycle the

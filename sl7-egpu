@@ -1353,9 +1353,9 @@ def auto():
         print(f'Dock {dock.name} is not in {CONFIG}; it stays unauthorised.')
         return
 
-    # A newly plugged dock often drops off about 0.2 s after it appears and
-    # returns about 0.7 s later, sometimes two or three times before it
-    # stays (6 of 13 fresh plugs in one session, on both ports). Let that
+    # On a kernel without patch 0025 of the driver series a newly plugged
+    # dock often drops off about 0.2 s after it appears and returns about
+    # 0.7 s later, sometimes two or three times before it stays. Let that
     # pass before touching it: if it went, its return is a new event.
     pause(SETTLE)
     if dock not in docks('0') or dock_id(dock) != mine[0]['dock']:
