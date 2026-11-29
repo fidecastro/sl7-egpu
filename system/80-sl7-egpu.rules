@@ -1,0 +1,3 @@
+# A USB4 dock arrived unauthorised: let sl7-egpu see whether the administrator
+# listed it in /etc/sl7-egpu/auto.conf. Nothing is trusted unless it is.
+ACTION=="add", SUBSYSTEM=="thunderbolt", ENV{DEVTYPE}=="thunderbolt_device", ATTR{authorized}=="0", RUN+="/usr/bin/systemctl --no-block start sl7-egpu-auto.service"

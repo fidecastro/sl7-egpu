@@ -1,55 +1,65 @@
 # sl7-egpu
 
-Attach and detach one external GPU on a Microsoft Surface Laptop 7 15"
-(`microsoft,romulus15`) running Linux with the USB4 driver series from
-[surface-laptop-7-usb4](https://github.com/fidecastro/surface-laptop-7-usb4).
+**TL;DR:** A working, no-nonsense eGPU switch for a **sovereign yet responsible Surface Laptop 7 owner** running Linux. Retail firmware keeps Linux out of the PCIe IOMMU at EL1, so the kernel USB4 driver won't silently auto-bind whatever random Thunderbolt hardware gets plugged in — and it shouldn't. `sl7-egpu` puts *you* in charge: explicitly trust the one external GPU function you own, bind stock `amdgpu` or proprietary `nvidia` cleanly, block accidental detaches while a render or CUDA client is still running, and return everything safely to inert before you pull the cable. One dependency-free Python file, tested on real AMD and NVIDIA hardware, backed by 70 automated fixture tests.
 
-> **There is no DMA protection.** On retail firmware Linux runs at EL1 and has
-> no IOMMU for devices behind the USB4 ports. A card you attach with this tool
-> can read and write all of the laptop's memory. The kernel driver therefore
-> holds every function behind a dock (no driver, bus mastering off) until you
-> name one; this tool is how you name it, and how you put it back. Use it only
-> with hardware you trust. A stock Nouveau probe of a Tesla P4 reset the laptop.
+Attach and detach one external GPU on a Microsoft Surface Laptop 7 15" (`microsoft,romulus15`) running Linux with the USB4 kernel series from [`surface-laptop-7-usb4`](https://github.com/fidecastro/surface-laptop-7-usb4).
 
-    ./sl7-egpu status
-    sudo ./sl7-egpu attach                      # the one held GPU, its stock driver
-    sudo ./sl7-egpu attach --driver nvidia --module-dir DIR
-    sudo ./sl7-egpu detach
+> **There is no DMA protection at EL1.** On retail firmware Linux runs at EL1 and has no IOMMU for devices behind the USB4 ports. A card you attach with this tool can read and write all of the laptop's memory. The kernel driver therefore holds each tunnelled endpoint function (no driver, bus mastering off) until you explicitly name one; this tool is how you name it, and how you put it back. Use it only with hardware you own and trust. A stock Nouveau probe of a Tesla P4 reset the laptop (`attach --driver nvidia` uses the kernel's named-driver reservation so Nouveau never touches the card).
 
-`status` reads sysfs only. `attach` authorises the dock for PCIe, trusts one
-function, and undoes everything if a step fails. `detach` refuses while a
-program still uses the card, then withdraws trust, verifies the hold, and
-deauthorises the dock so it can be unplugged. Work that could not be undone is
-recorded under `/run/sl7-egpu/` and retried by the next `detach`.
+---
 
-One Python file, standard library only. It needs root for anything but
-`status`.
+## Quick usage
 
-## What has been run
+```bash
+./sl7-egpu status
+sudo ./sl7-egpu attach                                 # attach the held GPU with its stock driver (e.g. amdgpu)
+sudo ./sl7-egpu attach --msi                           # enable DesignWare MSI (hinge-side port)
+sudo ./sl7-egpu attach --driver nvidia --module-dir DIR
+sudo ./sl7-egpu detach
+```
 
-| Card | Driver | Port | Result |
-|---|---|---|---|
-| Radeon Pro WX 2100 | `amdgpu` | hinge, `--msi` | Offscreen render verified with this tool (64 of 64 pixels), audio function left held, clean detach |
-| Tesla P4 | NVIDIA 580.196.11, proprietary | trackpad, `--no-msi` | Checked CUDA transfer with this tool |
-| Tesla P4 | NVIDIA 580.196.11, proprietary | hinge, MSI | Bound and got its MSI with this tool; CUDA not yet run with the tool on this port |
+- `status` reads sysfs only (no root needed).
+- `attach` authorises the dock for PCIe, explicitly trusts one GPU endpoint function, binds its driver, and rolls everything back in reverse if any step fails.
+- `detach` refuses while a program still has the card open (DRM graphics or NVIDIA compute/NVML), then withdraws trust, verifies the function is held with bus mastering off, and deauthorises the dock so it is safe to unplug. Any cleanup that could not finish is recorded under `/run/sl7-egpu/` and retried by the next `detach`.
 
-One dock (AOOSTAR AG03). Details, limits and what the link does at open and
-close: [docs/nvidia.md](docs/nvidia.md).
+One Python file, standard library only. Root is required for everything except `status`.
+
+---
+
+## What has been verified on hardware
+
+Measured on a 15-inch Surface Laptop 7 with an AOOSTAR AG03 dock:
+
+| Card | Driver & setup | Port | Result with `sl7-egpu` |
+| --- | --- | --- | --- |
+| **Radeon Pro WX 2100** | Stock `amdgpu`, PCIe DPM disabled (`amdgpu.ppfeaturemask=0xfff7bffb`) | Hinge, `--msi` | Verified offscreen render (**64/64 pixels**, 45 MSIs, 0 AER errors), sibling audio function left held, busy-detach refusal verified, clean detach |
+| **Tesla P4** (cooled) | NVIDIA `580.196.11` arm64 (proprietary) | Trackpad, `--no-msi` | Verified CUDA transfer (**4,096/4,096 words**, 7.5 GiB NVML, Gen 3 ×4 flat counters during compute), busy-detach refusal verified (open control device & live CUDA context), clean detach |
+| **Tesla P4** (cooled) | NVIDIA `580.196.11` arm64 (proprietary) | Hinge, default MSI | Cleanly reserved, bound, and allocated dedicated MSI (CUDA compute on the hinge port ran separately for 6,127 launches / 90 s on the research bench; not yet run through `sl7-egpu` on this port) |
+
+Busy-detach checks were verified on the **trackpad P4** and **hinge Radeon** (the hinge P4 trials stopped before that check).
+
+For full NVIDIA walkthrough, `--no-msi` guidance, and dock open/close link behavior, see [docs/nvidia.md](docs/nvidia.md). For full hardware measurements and the EL1/EL2 DMA audit, see [`surface-laptop-7-15in-facts`](https://github.com/fidecastro/surface-laptop-7-15in-facts).
+
+---
 
 ## Requirements
 
-- The kernel series above. `attach --driver nvidia` needs its `trust`
-  attribute to accept `<function> <driver> reserve` (listed in `trust_forms`).
-- For NVIDIA: the proprietary modules built for the running kernel. They are
-  not part of this repository.
+- The kernel series from [`surface-laptop-7-usb4`](https://github.com/fidecastro/surface-laptop-7-usb4) (`v0.1.0-alpha` or later). `attach --driver nvidia` requires the kernel's `trust` attribute to support `<function> <driver> reserve` (listed in `trust_forms`).
+- For AMD on the AOOSTAR AG03 dock: disable AMD PCIe dynamic power management (`amdgpu.ppfeaturemask=0xfff7bffb` at module load / boot) to keep the card-facing link at Gen 3 ×4 without link-down error storms.
+- For NVIDIA: the proprietary `nvidia.ko` and `nvidia-uvm.ko` modules built for your running kernel, plus matching userspace libraries. They are not included in this repository.
+
+---
 
 ## Tests
 
-    python3 tests/fixtures
+```bash
+python3 tests/fixtures
+```
 
-57 cases against a simulated sysfs and a stand-in kernel: no hardware, no root.
+70 automated fixture tests against a simulated sysfs and stand-in kernel: no dock, no GPU, no root required.
+
+---
 
 ## Licence
 
-MIT. Bench work done with OpenAI Codex; the tool written with Claude Fable 5.2.
-Every test ran on the author's own laptop.
+MIT ([LICENSE](LICENSE)). Bench work done with OpenAI Codex; tool written with Claude Fable 5.2. Every hardware test ran on the author's own laptop.

@@ -1,0 +1,11 @@
+[Unit]
+Description=Detach the external GPU at shutdown (sl7-egpu)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=-/usr/local/bin/sl7-egpu detach
+
+[Install]
+WantedBy=multi-user.target

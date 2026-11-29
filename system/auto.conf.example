@@ -1,0 +1,25 @@
+# /etc/sl7-egpu/auto.conf: the docks and cards sl7-egpu may attach by itself.
+# It must belong to root and be writable by root only.
+#
+# Each entry names ONE dock and ONE card. A card in that dock is attached when
+# the dock is plugged in. Everything else stays held, as without this file.
+# An attached card can read and write all of the laptop's memory, and a
+# hostile device can claim to be your dock and card: this list keeps out
+# accidents and unknown hardware, not an attacker with the laptop in hand.
+#
+# "sl7-egpu docks" prints the dock value for the dock that is plugged in.
+
+# [tesla-p4]
+# dock = <value printed by "sl7-egpu docks">
+# card = 10de:1bb3
+# driver = nvidia
+# module-dir = /path/to/nvidia/modules/for/this/kernel
+# msi = auto            ; auto: MSI where the port has it. yes | no to force
+# uvm = yes
+# group = video         ; who may open the device nodes; root only if absent
+# options = NVreg_Example=1 NVreg_Other=2
+
+# [radeon]
+# dock = <value printed by "sl7-egpu docks">
+# card = 1002:6995
+# msi = yes             ; no driver line: the kernel's own driver binds

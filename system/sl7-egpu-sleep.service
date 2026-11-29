@@ -1,0 +1,11 @@
+[Unit]
+Description=Detach the external GPU before sleep (sl7-egpu)
+Before=sleep.target
+
+[Service]
+Type=oneshot
+# A card still in use is not detached; the failure is logged and sleep goes on.
+ExecStart=-/usr/local/bin/sl7-egpu detach
+
+[Install]
+WantedBy=sleep.target

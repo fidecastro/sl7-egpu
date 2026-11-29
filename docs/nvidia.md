@@ -19,8 +19,8 @@ forms.
 
 | Port | Interrupt | Result with this tool |
 |---|---|---|
-| Hinge | MSI (the default) | Reserved, loaded a fresh `nvidia`, bound and got its MSI, twice. Both runs were stopped by the bench's own error gate before CUDA: the root's corrected-error count rose by 18 and by 16 after the first open. Not a tool failure, and no CUDA result with the tool on this port yet |
-| Trackpad | `--no-msi` (this port has no MSI at EL1) | First run stopped at CUDA context creation on one new replay timeout. After power-cycling the enclosure: 16 KiB uploaded, a kernel run on the card, 16 KiB downloaded, **4,096 of 4,096 words** matched on the CPU; NVML reported 7.5 GiB; link at 8 GT/s x4 throughout the compute |
+| Hinge | MSI (the default) | Reserved, loaded a fresh `nvidia`, bound and got its dedicated MSI, twice. Both attempts stopped before CUDA under a strict pre-compute error check (+18 and +16 root corrected errors after the first open, while the P4 replay count stayed flat). Not a tool failure, and no CUDA result with the tool on this port yet |
+| Trackpad | `--no-msi` (this port has no MSI at EL1) | First attempt stopped at CUDA context creation on one new replay timeout. After power-cycling the enclosure: 16 KiB uploaded, a kernel run on the card, 16 KiB downloaded, **4,096 of 4,096 words** matched on the CPU; NVML reported 7.5 GiB; link stayed at 8 GT/s x4 with flat counters throughout compute |
 
 On the passing run, `detach` refused with the control device open and again
 with a live CUDA context, and trust and the binding survived both refusals.
@@ -53,7 +53,7 @@ Any other card is refused unless `--unverified` is given. The fixtures in
 In order, and undone in reverse if any step fails:
 
 1. Authorises the dock for PCIe with the admission parameter set only for that
-   moment. Every function behind it starts held.
+   moment. Each endpoint function behind it starts held.
 2. Picks the held NVIDIA function (or the one named) and checks it is a card
    this path has been run with.
 3. Works out how `nvidia`, and nothing else, will get the card. NVIDIA's

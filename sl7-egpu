@@ -12,6 +12,8 @@ and to put it back before the dock is unplugged.
                          [--option KEY=VALUE]... [--no-msi] [--no-uvm]
                          [--group GROUP] [--unverified]
     sudo sl7-egpu detach [0000:03:00.0] [--force] [--keep-tunnel]
+    sudo sl7-egpu auto
+    sl7-egpu docks
 
 Without --driver the function gets whichever driver the kernel binds (amdgpu
 for a Radeon) and interrupts as the host's trusted_msi parameter says; --msi
@@ -20,9 +22,12 @@ other, is to claim the function; see docs/nvidia.md.
 
 A trusted function can read and write all of the laptop's memory. Trust only
 a card and a dock you own. Always detach before unplugging. Recognising a
-dock never grants trust: only an explicit attach does.
+dock never grants trust: only an explicit attach does, or an entry the
+administrator wrote in /etc/sl7-egpu/auto.conf, which "auto" acts on for that
+dock and that card alone; see docs/auto.md. "docks" prints what to write there.
 """
 import argparse
+import configparser
 import contextlib
 import errno
 import fcntl
@@ -49,6 +54,7 @@ PROC = Path('/proc')
 DEV = Path('/dev')
 HOLD = 'none-without-iommu'
 STATE = Path('/run/sl7-egpu')
+CONFIG = Path('/etc/sl7-egpu/auto.conf')
 BDF = r'[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]'
 MASTER = {True: 'on', False: 'off', None: 'UNREADABLE'}
 
@@ -189,6 +195,18 @@ def docks(authorized=None):
             if authorized is None or get(d / 'authorized') == authorized:
                 found.append(d)
     return found
+
+
+def root_has_msi(root):
+    """Whether the root complex can deliver MSI at all, from its device tree
+    node; None when that cannot be read."""
+    node = root / 'of_node'
+    if not node.exists():
+        return None
+    try:
+        return b'msi0' in (node / 'interrupt-names').read_bytes().split(b'\0')
+    except OSError:
+        return False
 
 
 def docks_of_root(root, authorized=None):
@@ -796,6 +814,9 @@ def attach(args):
                      (f' that {args.driver} could drive' if profile else ''))
         if not is_held(dev):
             die(f'{dev.name} is not verified held ({hold_state(dev)})')
+        if want_msi == 'Y' and root_has_msi(root_of(dev)) is False:
+            die(f'the port {dev.name} is on has no MSI; use --no-msi. '
+                f'{dev.name} stays held.')
         if (STATE / (dev.name + '.json')).exists():
             die(f'an earlier detach of {dev.name} left work unfinished; '
                 'run "sudo sl7-egpu detach" first')
@@ -1203,11 +1224,151 @@ def detach(args):
         print('The dock can be unplugged.')
 
 
+# --- automatic attach -------------------------------------------------------
+
+KEYS = {'dock', 'card', 'driver', 'module-dir', 'options', 'msi', 'uvm', 'group',
+        'unverified'}
+
+
+def config_trusted(path):
+    """The allowlist grants access to all memory: only root may write it."""
+    st = path.stat()
+    return st.st_uid == 0 and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+
+
+def allowlist():
+    """The entries of CONFIG, checked; [] when there is no file."""
+    if not CONFIG.exists():
+        return []
+    if not config_trusted(CONFIG):
+        die(f'{CONFIG} must belong to root and be writable by root only')
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read_string(CONFIG.read_text())
+    except (configparser.Error, OSError) as e:
+        die(f'{CONFIG}: {e}')
+    entries = []
+    for name in cp.sections():
+        s = cp[name]
+
+        def bad(why):
+            die(f'{CONFIG} [{name}]: {why}; nothing was changed')
+        unknown = set(s) - KEYS
+        if unknown:
+            bad(f'unknown key {sorted(unknown)[0]}')
+        entry = {'name': name, 'dock': s.get('dock', '').strip().lower(),
+                 'card': s.get('card', '').strip().lower(),
+                 'driver': s.get('driver', '').strip() or None,
+                 'module_dir': s.get('module-dir', '').strip() or None,
+                 'options': s.get('options', '').split(),
+                 'msi': s.get('msi', 'auto').strip().lower(),
+                 'group': s.get('group', '').strip() or None}
+        if not entry['dock']:
+            bad('no dock')
+        if not re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{4}', entry['card']):
+            bad('card must be vendor:device, like 10de:1bb3')
+        if entry['driver'] and entry['driver'] not in PROFILES:
+            bad(f'no profile for driver {entry["driver"]}')
+        if entry['msi'] not in ('auto', 'yes', 'no'):
+            bad('msi must be auto, yes or no')
+        try:
+            entry['uvm'] = s.getboolean('uvm', fallback=True)
+            entry['unverified'] = s.getboolean('unverified', fallback=False)
+        except ValueError:
+            bad('uvm and unverified take yes or no')
+        if not entry['driver'] and (entry['module_dir'] or entry['options'] or
+                                    entry['group'] or entry['unverified'] or
+                                    not entry['uvm']):
+            bad('module-dir, options, uvm, group and unverified need a driver')
+        entries.append(entry)
+    return entries
+
+
+def dock_id(dock):
+    try:
+        return get(dock / 'unique_id').lower()
+    except OSError:
+        return None
+
+
+def list_docks():
+    found = docks()
+    if not found:
+        print('No dock is plugged in.')
+        return
+    for dock in found:
+        print(f'{dock.name} ({get(dock / "device_name")}): dock = {dock_id(dock) or "(unreadable)"}')
+    print('That value identifies your dock. It belongs in /etc/sl7-egpu/auto.conf '
+          'and nowhere public.')
+
+
+def auto():
+    """Attach the card of an allowlisted dock, if that is what is plugged in.
+    Exits quietly, with nothing changed, in every other case."""
+    entries = allowlist()
+    if not entries:
+        print(f'Automatic attach is not set up ({CONFIG} has no entries).')
+        return
+    if saved_state(HOST) or recorded():
+        print('An earlier attach or detach is on record; automatic attach leaves '
+              'things as they are. See "sl7-egpu status".')
+        return
+    if functions():
+        print('A dock is already authorised for PCIe; nothing to do.')
+        return
+    waiting = docks('0')
+    if len(waiting) != 1:
+        print(f'{len(waiting)} unauthorised docks; automatic attach needs exactly one.')
+        return
+    dock = waiting[0]
+    mine = [e for e in entries if e['dock'] == dock_id(dock)]
+    if not mine:
+        print(f'Dock {dock.name} is not in {CONFIG}; it stays unauthorised.')
+        return
+
+    # Look at what is behind it. Everything there is held, and the dock goes
+    # back to unauthorised unless the card is one the allowlist names for it.
+    problems = []
+    with contextlib.ExitStack() as undo:
+        undo.callback(unwound, {}, problems)
+        authorise_dock(None, undo, problems)
+        held = [d for d in functions() if is_display(d) and is_held(d)]
+        match = [(d, e) for d in held for e in mine if e['card'] == ident(d)]
+        if len(match) != 1:
+            seen = ' '.join(ident(d) for d in held) or 'no held graphics function'
+            die(f'dock {dock.name} is allowed, but what is behind it is not '
+                f'({seen}); nothing was trusted')
+        undo.pop_all()
+    dev, entry = match[0]
+    msi = entry['msi']
+    if msi == 'auto':
+        # A named driver wants MSI where the port has it; otherwise the
+        # host's own setting stands.
+        has = root_has_msi(root_of(dev))
+        msi = 'no' if has is False else 'yes' if entry['driver'] else None
+    args = argparse.Namespace(
+        command='attach', function=dev.name, driver=entry['driver'],
+        module_dir=entry['module_dir'], option=entry['options'],
+        msi=msi == 'yes' and not entry['driver'], no_msi=msi == 'no',
+        no_uvm=not entry['uvm'], group=entry['group'],
+        unverified=entry['unverified'], force=False, keep_tunnel=False)
+    print(f'Dock {dock.name} and {ident(dev)} match [{entry["name"]}] in {CONFIG}.')
+    try:
+        attach(args)
+    except SystemExit:
+        # The attach undid its own steps; the dock was authorised here.
+        left = []
+        deauthorise_if_unused(dock, left)
+        for problem in left:
+            warn(problem)
+        raise
+
+
 # --- command line -----------------------------------------------------------
 
 def parse(argv):
     p = argparse.ArgumentParser(prog='sl7-egpu', add_help=False)
-    p.add_argument('command', choices=('status', 'attach', 'detach'))
+    p.add_argument('command', choices=('status', 'attach', 'detach', 'auto', 'docks'))
     p.add_argument('function', nargs='?')
     p.add_argument('--driver', choices=sorted(PROFILES))
     p.add_argument('--module-dir')
@@ -1231,6 +1392,8 @@ def parse(argv):
        (only_profile and not args.driver) or (args.msi and args.no_msi) or \
        ((args.force or args.keep_tunnel) and args.command != 'detach'):
         sys.exit(__doc__)
+    if args.function and args.command in ('auto', 'docks', 'status'):
+        sys.exit(__doc__)
     if args.function and not re.fullmatch(BDF, args.function):
         die('name the function like 0000:03:00.0')
     return args
@@ -1241,8 +1404,11 @@ def main(argv=None):
     if args.command == 'status':
         status()
         return
+    if args.command == 'docks':
+        list_docks()
+        return
     if os.geteuid() != 0:
-        die('attach and detach need root')
+        die('attach, detach and auto need root')
     # One attach or detach at a time: they share the host's policy switches.
     STATE.mkdir(mode=0o700, exist_ok=True)
     with (STATE / 'lock').open('w') as lock:
@@ -1252,6 +1418,8 @@ def main(argv=None):
             die('another sl7-egpu attach or detach is running')
         if args.command == 'attach':
             attach(args)
+        elif args.command == 'auto':
+            auto()
         else:
             detach(args)
 

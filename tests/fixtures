@@ -37,6 +37,9 @@ def load_tool():
     return mod
 
 
+DOCK_ID = '00000000-0000-0000-ffff-ffffffffffff'      # made up
+
+
 class Machine:
     """The laptop with one dock, as the tool sees it."""
 
@@ -72,6 +75,11 @@ class Machine:
         t.MSI.write_text('N\n')
         (self.dock / 'authorized').write_text('0\n')
         (self.dock / 'device_name').write_text('TBT5\n')
+        (self.dock / 'unique_id').write_text(DOCK_ID + '\n')
+        t.CONFIG = tmp / 'etc/auto.conf'
+        self.msi_lines = None       # None: no device tree node; b'': a root without MSI
+        self.config_ok = True       # root-owned and not writable by others
+        t.config_trusted = lambda path: self.config_ok
         (t.TB / '0-2').symlink_to(self.dock)
         (t.PROC / 'devices').write_text('Character devices:\n  1 mem\n\nBlock devices:\n259 blkext\n')
         self.real_put = t.put
@@ -111,6 +119,10 @@ class Machine:
             (self.root / attr).write_text('')
         if self.forms:
             (self.root / 'trust_forms').write_text(self.forms)
+        if self.msi_lines is not None:      # the root's device tree node
+            (self.root / 'of_node').mkdir()
+            if self.msi_lines:
+                (self.root / 'of_node/interrupt-names').write_bytes(self.msi_lines)
         (self.t.ROOTS / '1c28000.pcie').symlink_to(self.root)
         for bdf in (ROOT_PORT, UP, DOWN):
             self.add(bdf, '8086', '5786', '0x060400')
@@ -1015,6 +1027,145 @@ class Build26(Case):
         code, out = self.m.tool('detach')
         self.assertEqual(code, 0, out)
         self.assertIn('nouveau', self.m.modules())
+
+
+class Auto(Case):
+    """Automatic attach: only a dock and a card the administrator listed."""
+
+    P4 = f'[p4]\ndock = {DOCK_ID}\ncard = 10de:1bb3\ndriver = nvidia\n'
+
+    def setUp(self):
+        super().setUp()
+        self.m.register('nouveau')
+
+    def config(self, text):
+        self.t.CONFIG.parent.mkdir(exist_ok=True)
+        self.t.CONFIG.write_text(text.replace('DIR', self.tmp.name))
+
+    def untouched(self):
+        self.assertEqual(self.m.trust_writes, [])
+        self.assertEqual(self.m.log, [])
+        self.held_and_quiet()
+
+    def test_not_set_up(self):
+        code, out = self.m.tool('auto')
+        self.assertFalse(code)
+        self.assertIn('not set up', out)
+        self.untouched()
+
+    def test_unknown_dock_stays_unauthorised(self):
+        self.config(self.P4.replace(DOCK_ID, 'some-other-dock'))
+        code, out = self.m.tool('auto')
+        self.assertFalse(code)
+        self.assertIn('is not in', out)
+        self.assertNotIn('Authorising', out)
+        self.untouched()
+
+    def test_listed_dock_and_card_attach(self):
+        self.config(self.P4 + 'module-dir = DIR\n')
+        code, out = self.m.tool('auto')
+        self.assertFalse(code, out)
+        self.assertIn('match [p4]', out)
+        self.assertEqual(self.m.trust_writes, [GPU + ' nvidia reserve'])
+        self.assertEqual(self.t.driver(self.m.dev()), 'nvidia')
+        self.assertEqual(self.m.msi_at_trust, 'Y')
+        self.assertEqual(self.t.get(self.t.POLICY), 'N')
+        # A second event while attached changes nothing.
+        code, out = self.m.tool('auto')
+        self.assertFalse(code)
+        self.assertEqual(len(self.m.trust_writes), 1)
+        # And an ordinary detach ends it.
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.held_and_quiet()
+
+    def test_listed_dock_with_another_card(self):
+        self.config(self.P4.replace('10de:1bb3', '10de:1e87'))
+        code, out = self.m.tool('auto')
+        self.assertTrue(code)
+        self.assertIn('what is behind it is not (10de:1bb3); nothing was trusted', out)
+        self.untouched()
+
+    def test_port_without_msi(self):
+        self.m.msi_lines = b''                       # a root with no MSI interrupts
+        self.config(self.P4 + 'module-dir = DIR\n')
+        code, out = self.m.tool('auto')
+        self.assertFalse(code, out)
+        self.assertEqual(self.m.msi_at_trust, 'N')
+        self.assertIn('insmod nvidia NVreg_ModifyDeviceFiles=0 NVreg_EnableMSI=0', self.m.log)
+
+    def test_port_with_msi(self):
+        self.m.msi_lines = b'msi0\0msi1\0global\0'
+        self.config(self.P4 + 'module-dir = DIR\n')
+        self.assertFalse(self.m.tool('auto')[0])
+        self.assertEqual(self.m.msi_at_trust, 'Y')
+
+    def test_manual_attach_says_when_the_port_has_no_msi(self):
+        self.m.msi_lines = b''
+        code, out = self.attach()
+        self.assertTrue(code)
+        self.assertIn('has no MSI; use --no-msi', out)
+        self.untouched()
+
+    def test_failed_attach_releases_the_dock(self):
+        self.config(self.P4 + 'module-dir = DIR\n')
+        self.m.fail.add('insmod nvidia')
+        code, out = self.m.tool('auto')
+        self.assertTrue(code)
+        self.assertIn('the nvidia driver did not load', out)
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
+    def test_config_others_can_write_is_refused(self):
+        self.config(self.P4)
+        self.m.config_ok = False
+        code, out = self.m.tool('auto')
+        self.assertTrue(code)
+        self.assertIn('must belong to root', out)
+        self.untouched()
+
+    def test_bad_entry_is_refused(self):
+        for text, said in ((self.P4 + 'modul-dir = DIR\n', 'unknown key modul-dir'),
+                           (self.P4.replace('10de:1bb3', 'tesla'), 'card must be'),
+                           (self.P4.replace('nvidia', 'nouveau'), 'no profile for driver'),
+                           (self.P4 + 'msi = maybe\n', 'msi must be'),
+                           (f'[x]\ndock = {DOCK_ID}\ncard = 1002:6995\ngroup = video\n', 'need a driver')):
+            self.config(text)
+            code, out = self.m.tool('auto')
+            self.assertTrue(code)
+            self.assertIn(said, out)
+            self.untouched()
+
+    def test_unfinished_work_is_left_alone(self):
+        self.config(self.P4 + 'module-dir = DIR\n')
+        self.assertFalse(self.m.tool('auto')[0])
+        self.m.fail.add('rmmod nvidia')
+        self.assertNotEqual(self.m.tool('detach')[0], 0)     # held, clean-up unfinished
+        writes = list(self.m.trust_writes)
+        code, out = self.m.tool('auto')
+        self.assertFalse(code)
+        self.assertEqual(self.m.trust_writes, writes)
+
+    def test_docks_prints_the_value_to_list(self):
+        self.t.os.geteuid = lambda: 1000                     # no root needed
+        code, out = self.m.tool('docks')
+        self.assertFalse(code)
+        self.assertIn(f'0-2 (TBT5): dock = {DOCK_ID}', out)
+
+
+class AutoRadeon(Case):
+    card = ('1002', '6995', '0x030000')
+
+    def test_stock_driver(self):
+        self.m.register('amdgpu')
+        self.t.CONFIG.parent.mkdir()
+        self.t.CONFIG.write_text(f'[wx2100]\ndock = {DOCK_ID}\ncard = 1002:6995\nmsi = yes\n')
+        code, out = self.m.tool('auto')
+        self.assertFalse(code, out)
+        self.assertEqual(self.m.trust_writes, [GPU])
+        self.assertEqual(self.t.driver(self.m.dev()), 'amdgpu')
+        self.assertEqual(self.m.msi_at_trust, 'Y')
+        self.assertTrue(self.t.is_held(self.m.dev(AUDIO)))
 
 
 class Radeon(Case):

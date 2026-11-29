@@ -1,0 +1,7 @@
+[Unit]
+Description=Attach the external GPU of an allowlisted dock (sl7-egpu)
+Documentation=https://github.com/fidecastro/sl7-egpu
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/sl7-egpu auto
