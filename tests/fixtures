@@ -88,6 +88,8 @@ class Machine:
         t.make_node, t.remove_nodes = self.make_node, self.remove_nodes
         t.char_dev = self.char_dev
         t.wait_for = lambda predicate, seconds: predicate()
+        self.on_pause = None          # what happens while "auto" lets a dock settle
+        t.pause = lambda seconds: self.on_pause and self.on_pause()
         t.os.geteuid = lambda: 0
 
     # -- the tree ------------------------------------------------------------
@@ -1212,6 +1214,23 @@ class Auto(Case):
         self.assertEqual(self.t.get(self.m.dock / 'authorized'), '0')
         self.m.fail.clear()
         self.assertFalse(self.m.tool('auto')[0])              # then it carries on
+        self.assertEqual(self.t.driver(self.m.dev()), 'nvidia')
+
+    def test_dock_that_drops_right_after_arriving(self):
+        self.config(self.P4 + 'module-dir = DIR\n')
+        link = self.t.TB / '0-2'
+        self.m.on_pause = link.unlink                      # gone 0.2 s after it came
+        code, out = self.m.tool('auto')
+        self.assertFalse(code, out)
+        self.assertIn('dropped off right after arriving', out)
+        self.assertNotIn('Authorising', out)
+        self.assertEqual(self.m.trust_writes, [])
+        self.assertEqual(self.t.get(self.t.POLICY), 'N')
+        # It is back: the new event attaches.
+        link.symlink_to(self.m.dock)
+        self.m.on_pause = None
+        code, out = self.m.tool('auto')
+        self.assertFalse(code, out)
         self.assertEqual(self.t.driver(self.m.dev()), 'nvidia')
 
     def test_docks_prints_the_value_to_list(self):

@@ -86,9 +86,12 @@ is pulled. If it happens anyway:
 
 ## Limits
 
-- The first plug can fail: the kernel sometimes cannot bring the tunnel up,
-  and the dock drops off and returns about half a second later. The tool
-  reports that in one line and the dock's return is handled as a new plug.
+- A freshly plugged dock usually drops off the bus about 0.2 s after it
+  appears and returns about 0.7 s later, then stays (11 of 13 fresh plugs in
+  one session, on both ports, whether or not anything was authorised). This
+  is in the link bring-up, not in this tool, and its cause is not known yet.
+  The automatic attach waits 0.6 s before touching a new dock and lets the
+  dock's return start it again, so the only effect is a short delay.
 - Whether the plug event fires again after wake has not been checked on
   hardware. If it does not, `sudo sl7-egpu auto` after wake attaches.
 - If the card's link comes up degraded, the attach may fail; power-cycle the
