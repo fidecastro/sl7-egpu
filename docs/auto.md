@@ -85,21 +85,24 @@ is pulled. If it happens anyway:
 - If that clean-up cannot finish, for example because a program still holds
   the driver, the automatic attach stops and says so; fix the cause and run
   `sudo sl7-egpu detach`.
-- Tested once: an idle Radeon with `amdgpu` bound, pulled at the hinge-side
-  port. The laptop and its desktop carried on, `amdgpu` logged errors while
-  the card vanished, and the card rendered again after replugging. A pull
-  with a card in use, or with NVIDIA's driver bound, has not been tested.
+- Tested twice with the same idle Radeon with `amdgpu` bound, pulled at the
+  hinge-side port. The laptop and its desktop carried on, and on a kernel
+  with patch 0025 the next hinge plug cleared the leftover record and
+  rendered again automatically (an earlier kernel revision needed a manual
+  `detach` first). A pull with a card in use, or with NVIDIA's driver bound,
+  has not been tested.
 
 ## Limits
 
-- On a kernel without patch 0025 of the driver series, a freshly plugged dock
+- On a kernel without patch 0025 (`v0.1.0-alpha`), a freshly plugged dock
   often drops off the bus about 0.2 s after it appears and returns about
   0.7 s later, once, twice or three times before it stays (about 4 fresh
   plugs in 10, on both ports). The cause was the Thunderbolt core's retimer
-  scan on the laptop's own port; with patch 0025, 20 fresh plugs in a row
-  held. The automatic attach still waits 0.6 s before touching a new dock
-  and lets a dock's return start it again, so on either kernel the only
-  effect is a short delay.
+  scan on the laptop's own port; with patch 0025 (`v0.1.1-alpha`), 20 fresh
+  plugs in a row held. An earlier version of this tool attached on
+  `v0.1.0-alpha` once the dock came back; `v0.2.0` adds a 0.6 s settling
+  wait meant for that, which has been verified on `v0.1.1-alpha` but not
+  re-tested on `v0.1.0-alpha`.
 - Whether the plug event fires again after wake has not been checked on
   hardware. If it does not, `sudo sl7-egpu auto` after wake attaches.
 - If the card's link comes up degraded, the attach may fail; power-cycle the

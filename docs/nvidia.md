@@ -8,7 +8,9 @@ any dock: this is userspace, and it only uses the `trust`, `distrust` and
 
 There is no IOMMU for tunnelled PCIe on this laptop at EL1. A trusted card can
 read and write all memory. Plugging a dock in, and recognising which dock it
-is, never grants trust; only an explicit `attach` does.
+is, never grants trust by default; only an explicit `attach` (or an explicit
+dock+card entry you add to `/etc/sl7-egpu/auto.conf` when opt-in auto mode is
+enabled) does.
 
 ## What has been run
 
@@ -19,7 +21,7 @@ forms.
 
 | Port | Interrupt | Result with this tool |
 |---|---|---|
-| Hinge | MSI (the default) | Checked CUDA transfer through the automatic attach on a real plug: 16 KiB uploaded, a kernel run on the card, 16 KiB downloaded, **4,096 of 4,096 words** matched; NVML reported 7.5 GiB; link at 8 GT/s x4 throughout the work; `detach` refused while the client held the card. Four earlier attempts on this port bound and got MSI but were stopped before CUDA by the bench's own check, which counted the root port still reporting, a few milliseconds after the open, corrected errors from the dip during it |
+| Hinge | MSI (the default) | Checked CUDA transfer through the automatic attach on a real plug: 16 KiB uploaded, a kernel run on the card, 16 KiB downloaded, **4,096 of 4,096 words** matched; NVML reported 7.5 GiB; link at 8 GT/s x4 throughout the work; `detach` refused while the client held the card. Three earlier bench attempts had stopped before CUDA on post-open aggregate root counter ticks while the card's counter was already flat, and one stopped on a single root-local replay timeout during context creation |
 | Trackpad | `--no-msi` (this port has no MSI at EL1) | First attempt stopped at CUDA context creation on one new replay timeout. After power-cycling the enclosure: 16 KiB uploaded, a kernel run on the card, 16 KiB downloaded, **4,096 of 4,096 words** matched on the CPU; NVML reported 7.5 GiB; link stayed at 8 GT/s x4 with flat counters throughout compute |
 
 On the passing run, `detach` refused with the control device open and again
