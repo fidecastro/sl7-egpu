@@ -3,14 +3,19 @@
 With this mode on, plugging in a dock you have listed attaches the card you
 have listed for it, with no command typed. It is off unless you turn it on.
 
-**Status: run on hardware on the hinge-side port, a few times.** With the
-installer's udev rule and service, a real plug bound a Radeon Pro WX 2100
-(render verified, audio left held) and a Tesla P4 with NVIDIA's driver (bound
-with MSI; that session's CUDA work was stopped by the bench before it began).
-A wrong card, an empty list, and MSI forced on the trackpad-side port were
-each refused with the dock released. Not run: automatic attach on the
-trackpad-side port, sleep or shutdown with a card attached, and a cable pull
-with a card in use.
+**Status: run on hardware on both ports, a few times each,** with the
+installer's udev rule and service and the kernel series including patch 0025.
+
+| What | Result |
+|---|---|
+| Radeon Pro WX 2100, hinge side, a real plug | Bound on the first plug event; render verified (64 of 64 pixels); audio function left held |
+| The same card pulled with `amdgpu` bound and idle, then replugged | The laptop carried on; the next plug finished the leftover record by itself, bound again, and a second render verified |
+| Tesla P4 with NVIDIA's driver, hinge side, a real plug | Reserved, driver loaded and bound with MSI on the first plug event. That session's CUDA work was stopped by the bench's error check before it began |
+| Tesla P4, trackpad side, `msi = auto` | The legacy interrupt was chosen from the device tree, and the driver bound with it |
+| A wrong card, an empty list, MSI forced on the trackpad side | Each refused, dock released |
+
+Not run: sleep or shutdown with a card attached, a cable pull with a card in
+use or with NVIDIA's driver bound, and CUDA through the automatic attach.
 
 ## What it changes
 
