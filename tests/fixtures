@@ -47,6 +47,8 @@ class Machine:
         self.on_settle = None         # what udev does while the tool waits
         self.on_trust = None
         self.registered = []          # PCI drivers, in registration order
+        self.refuse = set()           # (file name, value) writes that fail
+        self.dead_config = False      # the PCI command reads all ones
         sysfs = tmp / 'sys'
         self.router = sysfs / 'devices/platform/soc/15600000.usb4'
         self.root = self.router / '1c28000.pcie'
@@ -118,12 +120,16 @@ class Machine:
     def master(self, dev, on):
         cfg = bytearray((dev / 'config').read_bytes())
         cfg[4] = 4 if on else 0
+        if self.dead_config:
+            cfg[4] = cfg[5] = 0xff
         (dev / 'config').write_bytes(bytes(cfg))
 
     # -- the kernel ------------------------------------------------------------
 
     def put(self, path, value):
         t = self.t
+        if (path.name, value) in self.refuse:
+            raise OSError(errno.EIO, 'Input/output error')
         if path.resolve() == (self.dock / 'authorized').resolve():
             self.real_put(path, value)
             if value == '1' and t.get(t.POLICY) == 'Y':
@@ -165,7 +171,7 @@ class Machine:
         else:
             self.real_put(path, value)
 
-    def register(self, module, extra_devices=()):
+    def register(self, module, extra_devices=(), msi='1'):
         t = self.t
         name = module.replace('-', '_')
         (t.MODULES / name / 'holders').mkdir(parents=True)
@@ -184,7 +190,16 @@ class Machine:
                 (t.DRIVERS / name / bdf).mkdir()
             if name == 'nvidia':
                 table = table.replace('\nBlock', '195 nvidia\n195 nvidiactl\n\nBlock')
+                self.params(msi)
         (t.PROC / 'devices').write_text(table)
+
+    def params(self, msi):
+        d = self.t.PROC / 'driver/nvidia'
+        d.mkdir(parents=True, exist_ok=True)
+        if msi is None:
+            (d / 'params').unlink(missing_ok=True)
+        else:
+            (d / 'params').write_text(f'ResmanDebugLevel: 4294967295\nEnableMSI: {msi}\n')
 
     def unregister(self, name):
         t = self.t
@@ -204,6 +219,8 @@ class Machine:
             (t.DRIVERS / name).rmdir()
             self.registered.remove(name)
             table = table.replace('195 nvidia\n195 nvidiactl\n', '')
+            if name == 'nvidia':
+                self.params(None)
         (t.PROC / 'devices').write_text(table)
         (mod / 'holders').rmdir()
         (mod / 'refcnt').unlink()
@@ -211,6 +228,8 @@ class Machine:
 
     def run(self, *cmd):
         cmd = [str(c) for c in cmd]
+        if ' '.join(cmd[:2]) in self.fail:
+            raise RuntimeError(f'{" ".join(cmd[:2])}: failed')
         if cmd[:2] == ['modprobe', '-R']:
             vendor = cmd[2][5:9]
             return '\n'.join(d for d, v in CLAIMS.items() if v == vendor and d != 'nvidia')
@@ -228,7 +247,11 @@ class Machine:
             raise RuntimeError(f'{key}: File exists')
         if cmd[0] in ('modprobe', 'insmod'):
             if not loaded:
-                self.register(name)
+                msi = [o.split('=')[1] for o in cmd[2:] if o.startswith('NVreg_EnableMSI=')]
+                if name == 'nvidia':
+                    self.register(name, msi=msi[0] if msi else '1')
+                else:
+                    self.register(name)
         elif cmd[0] == 'rmmod':
             self.unregister(name)
         return ''
@@ -351,7 +374,8 @@ class NvidiaP4(Case):
         code, out = self.m.tool('detach')
         self.assertEqual(code, 0, out)
         self.assertEqual(self.m.log, ['rmmod nvidia_uvm', 'rmmod nvidia', 'modprobe nouveau'])
-        self.assertIn('held again: no driver, bus mastering off, runtime power control back to auto', out)
+        self.assertIn('is verified held: no driver, bus mastering off.', out)
+        self.assertIn('runtime power control back to auto.', out)
         self.assertIn('link when released: card 8.0 GT/s PCIe x4', out)
         self.assertIn('The dock can be unplugged.', out)
         self.assertEqual(self.m.modules(), ['nouveau'])
@@ -407,8 +431,8 @@ class NvidiaP4(Case):
         # Something loads Nouveau again after it was unloaded.
         real = self.m.register
 
-        def register(name, extra_devices=()):
-            real(name, extra_devices)
+        def register(name, extra_devices=(), msi='1'):
+            real(name, extra_devices, msi)
             if name == 'nvidia':
                 real('nouveau')
         self.m.register = register
@@ -457,6 +481,195 @@ class NvidiaP4(Case):
         self.assertNotEqual(code, 0)
         self.assertIn('has only been run with Tesla P4 (10de:1bb3)', out)
         self.assertEqual(self.m.log, [])
+        self.held_and_quiet()
+
+    # 1. A failure right after trust must still take trust back.
+    def test_msi_switch_not_restored_after_trust(self):
+        self.m.on_trust = lambda: self.m.refuse.add(('trusted_msi', 'N'))
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.m.msi_at_trust, 'Y')
+        self.assertFalse(self.m.dev().exists())           # withdrawn, then retired
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '0')
+        self.assertEqual(self.t.roots(), [])
+        self.assertIn('trusted_msi is not back at N: set it by hand', out)
+        self.assertIn('undone, but not completely', out)
+        self.assertEqual(self.t.get(self.t.MSI), 'Y')     # as reported, not hidden
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.assertEqual(self.m.nodes(), [])
+        self.assertTrue((self.t.STATE / (GPU + '.json')).exists())   # record kept
+        self.assertEqual(out.count('trusted_msi is not back at N'), 1)
+        # The cause is fixed: a plain detach puts the switch back.
+        self.m.refuse.clear()
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.held_and_quiet()
+
+    # 2. An unreadable PCI command is not a verified hold.
+    def test_unreadable_command_is_not_a_hold(self):
+        self.assertEqual(self.attach()[0], 0)
+        self.m.dead_config = True
+        code, out = self.m.tool('detach')
+        self.assertNotEqual(code, 0)
+        self.assertIn('could not be verified held', out)
+        self.assertIn('bus mastering UNREADABLE', out)
+        self.assertNotIn('can be unplugged', out)
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '1')
+        self.assertTrue((self.t.STATE / (GPU + '.json')).exists())
+        self.assertIsNone(self.t.master(self.m.dev()))
+        self.assertFalse(self.t.is_held(self.m.dev()))
+        self.assertIn('UNKNOWN (PCI command unreadable)', self.m.tool('status')[1])
+
+    def test_short_command_read_is_unknown(self):
+        self.assertEqual(self.attach()[0], 0)
+        (self.m.dev() / 'config').write_bytes(bytes(5))
+        self.assertIsNone(self.t.master(self.m.dev()))
+
+    def test_unverified_hold_is_not_attached(self):
+        self.m.dead_config = True
+        self.m.t.put(self.t.POLICY, 'Y')
+        self.m.t.put(self.t.TB / '0-2' / 'authorized', '1')
+        self.m.t.put(self.t.POLICY, 'N')
+        self.m.master(self.m.dev(), False)
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('is not verified held', out)
+        self.assertIsNone(self.m.msi_at_trust)
+
+    # 3. Clean-up that fails is reported, recorded and retried.
+    def unfinished(self, failing, said):
+        self.assertEqual(self.attach()[0], 0)
+        self.m.fail.add(failing)
+        code, out = self.m.tool('detach')
+        self.assertNotEqual(code, 0)
+        self.assertIn('is verified held', out)
+        self.assertIn('Host clean-up is NOT finished', out)
+        self.assertIn(said, out)
+        self.assertNotIn('can be unplugged', out)
+        self.assertTrue(self.t.is_held(self.m.dev()))
+        self.assertEqual(self.t.get(self.m.dock / 'authorized'), '1')
+        self.assertTrue((self.t.STATE / (GPU + '.json')).exists())
+        # A new attach is refused until the old work is finished.
+        self.assertIn('left work unfinished', self.attach()[1])
+        # The cause is fixed; trust is already gone; a plain detach finishes.
+        self.m.fail.clear()
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.assertIn('finishing the clean-up', out)
+        self.assertIn('The dock can be unplugged.', out)
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
+    def test_core_module_will_not_unload(self):
+        self.unfinished('rmmod nvidia', 'nvidia is still loaded')
+
+    def test_competitor_will_not_reload(self):
+        self.unfinished('modprobe nouveau', 'nouveau was not loaded again')
+
+    def test_power_control_not_restored(self):
+        self.assertEqual(self.attach()[0], 0)
+        self.m.refuse.add(('control', 'auto'))
+        code, out = self.m.tool('detach')
+        self.assertNotEqual(code, 0)
+        self.assertIn('runtime power control of 0000:03:00.0 is not back at auto', out)
+        self.assertNotIn('can be unplugged', out)
+        self.m.refuse.clear()
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.held_and_quiet()
+
+    def test_record_outlives_the_dock(self):
+        self.assertEqual(self.attach()[0], 0)
+        self.m.fail.add('rmmod nvidia')
+        self.assertNotEqual(self.m.tool('detach')[0], 0)
+        self.m.put(self.m.dock / 'authorized', '0')        # the dock went away
+        self.m.fail.clear()
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
+    def test_shared_driver_is_preserved(self):
+        # Another NVIDIA card already uses the module.
+        self.m.on_settle = None
+        self.m.register('nvidia', extra_devices=[OTHER])
+        code, out = self.m.tool('attach', '--driver', 'nvidia')
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('nvidia0', self.m.nodes())         # its minor is not ours to guess
+        code, out = self.m.tool('detach')
+        self.assertEqual(code, 0, out)
+        self.assertIn('nvidia still drives ' + OTHER, out)
+        self.assertEqual(self.m.modules(), ['nvidia', 'nvidia_uvm'])
+        self.assertIn('nvidiactl', self.m.nodes())
+
+    # 4. The MSI policy in force is the one asked for.
+    def test_no_msi_overrides_a_host_that_allows_it(self):
+        self.t.MSI.write_text('Y\n')
+        code, out = self.attach('--no-msi')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.msi_at_trust, 'N')
+        self.assertEqual(self.t.get(self.t.MSI), 'Y')       # put back
+        self.assertIn('legacy interrupt', out)
+
+    def test_loaded_core_with_other_msi_setting(self):
+        self.m.on_settle = None
+        self.m.register('nvidia', msi='0')
+        code, out = self.m.tool('attach', '--driver', 'nvidia')
+        self.assertNotEqual(code, 0)
+        self.assertIn('reports EnableMSI=0, but this attach needs 1', out)
+        self.assertIsNone(self.m.msi_at_trust)
+        self.assertEqual(self.m.modules(), ['nvidia'])       # not ours: left alone
+        self.held_and_quiet()
+
+    def test_loaded_core_with_unreadable_setting(self):
+        self.m.on_settle = None
+        self.m.register('nvidia', msi=None)
+        code, out = self.m.tool('attach', '--driver', 'nvidia')
+        self.assertNotEqual(code, 0)
+        self.assertIn('EnableMSI=(unreadable)', out)
+        self.assertIsNone(self.m.msi_at_trust)
+
+    def test_loaded_core_refuses_options(self):
+        self.m.on_settle = None
+        self.m.register('nvidia')
+        code, out = self.attach('--option', 'NVreg_EnablePCIeGen3=1')
+        self.assertNotEqual(code, 0)
+        self.assertIn('already loaded', out)
+        self.assertIsNone(self.m.msi_at_trust)
+
+    def test_option_contradicts_msi(self):
+        code, out = self.attach('--option', 'NVreg_EnableMSI=0')
+        self.assertNotEqual(code, 0)
+        self.assertIn('contradicts', out)
+        self.assertEqual(self.m.log, [])
+        self.held_and_quiet()
+
+    def test_fresh_core_reports_other_setting(self):
+        real = self.m.params
+        self.m.params = lambda msi: real('0' if msi == '1' else msi)
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('nvidia reports EnableMSI=0, not 1', out)
+        self.assertIsNone(self.m.msi_at_trust)
+        self.assertEqual(self.m.modules(), ['nouveau'])
+        self.held_and_quiet()
+
+    # Named trust is not in this kernel: a lookup that fails decides nothing.
+    def test_alias_lookup_fails(self):
+        self.m.fail.add('modprobe -R')
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('cannot tell which drivers would claim', out)
+        self.assertIsNone(self.m.msi_at_trust)
+        self.assertEqual(self.m.log, [])
+        self.held_and_quiet()
+
+    def test_udev_does_not_settle(self):
+        self.m.fail.add('udevadm settle')
+        code, out = self.attach()
+        self.assertNotEqual(code, 0)
+        self.assertIn('cannot tell which drivers would claim', out)
+        self.assertIsNone(self.m.msi_at_trust)
         self.held_and_quiet()
 
     def test_dock_alone_grants_nothing(self):
@@ -509,6 +722,13 @@ class Radeon(Case):
         self.assertNotEqual(code, 0)
         self.assertIn('got no driver', out)
         self.held_and_quiet()
+
+    def test_no_msi_for_one_trust(self):
+        self.t.MSI.write_text('Y\n')
+        code, out = self.m.tool('attach', '--no-msi')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.m.msi_at_trust, 'N')
+        self.assertEqual(self.t.get(self.t.MSI), 'Y')
 
     def test_profile_flags_need_a_driver(self):
         code, out = self.m.tool('attach', '--no-uvm')

@@ -7,7 +7,7 @@ This tool is the supported way to lift that hold for one function you trust,
 and to put it back before the dock is unplugged.
 
     sl7-egpu status
-    sudo sl7-egpu attach [0000:03:00.0] [--msi]
+    sudo sl7-egpu attach [0000:03:00.0] [--msi | --no-msi]
     sudo sl7-egpu attach [0000:03:00.0] --driver nvidia [--module-dir DIR]
                          [--option KEY=VALUE]... [--no-msi] [--no-uvm]
                          [--group GROUP] [--unverified]
@@ -15,8 +15,8 @@ and to put it back before the dock is unplugged.
 
 Without --driver the function gets whichever driver the kernel binds (amdgpu
 for a Radeon) and interrupts as the host's trusted_msi parameter says; --msi
-allows MSI for this one trust. With --driver the named driver, and no other,
-is to claim the function; see docs/egpu-nvidia.md.
+and --no-msi set it for this one trust. With --driver the named driver, and no
+other, is to claim the function; see docs/egpu-nvidia.md.
 
 A trusted function can read and write all of the laptop's memory. Trust only
 a card and a dock you own. Always detach before unplugging. Recognising a
@@ -48,6 +48,7 @@ DEV = Path('/dev')
 HOLD = 'none-without-iommu'
 STATE = Path('/run/sl7-egpu')
 BDF = r'[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]'
+MASTER = {True: 'on', False: 'off', None: 'UNREADABLE'}
 
 # Drivers this tool knows how to bring up and take down beyond a plain trust.
 # @verified: the cards the combination has been run with on this laptop.
@@ -59,6 +60,7 @@ PROFILES = {
         # The tool makes the device nodes itself when it loads the module.
         'options': ['NVreg_ModifyDeviceFiles=0'],
         'msi_option': 'NVreg_EnableMSI',
+        'msi_setting': 'EnableMSI',
         'compute': 'nvidia-uvm',
         'chardevs': ('nvidia', 'nvidiactl', 'nvidia-frontend', 'nvidia-uvm'),
     },
@@ -140,10 +142,17 @@ def driver(dev):
 
 
 def master(dev):
-    with (dev / 'config').open('rb') as f:
-        f.seek(4)
-        cmd = f.read(2)
-    return len(cmd) == 2 and cmd != b'\xff\xff' and bool(cmd[0] & 4)
+    """Bus mastering on (True) or off (False); None when the PCI command
+    register cannot be read, which says nothing either way."""
+    try:
+        with (dev / 'config').open('rb') as f:
+            f.seek(4)
+            cmd = f.read(2)
+    except OSError:
+        return None
+    if len(cmd) != 2 or cmd == b'\xff\xff':
+        return None
+    return bool(cmd[0] & 4)
 
 
 def trusted(dev):
@@ -156,7 +165,16 @@ def is_display(dev):
 
 
 def is_held(dev):
-    return not driver(dev) and not master(dev) and get(dev / 'driver_override') == HOLD
+    """Verified held: no driver, a valid command read with bus mastering
+    clear, and the hold override in place."""
+    return not driver(dev) and master(dev) is False and \
+        get(dev / 'driver_override') == HOLD
+
+
+def hold_state(dev):
+    """What is known about a function that is not verified held."""
+    return (f'driver {driver(dev) or "none"}, bus mastering {MASTER[master(dev)]}, '
+            f'override "{get(dev / "driver_override")}"')
 
 
 def docks(authorized=None):
@@ -303,11 +321,8 @@ def module_devices(name):
 
 def resolve_alias(dev):
     """Installed modules that would claim @dev by its modalias."""
-    try:
-        out = run('modprobe', '-R', get(dev / 'modalias'))
-    except (RuntimeError, OSError):
-        return []
-    return [n.replace('-', '_') for n in out.split()]
+    return [n.replace('-', '_')
+            for n in run('modprobe', '-R', get(dev / 'modalias')).split()]
 
 
 def load_module(name, module_dir, options):
@@ -340,7 +355,7 @@ def clear_competitors(dev, wanted):
         busy = module_devices(name)
         if busy or refcnt(name) > 0:
             for done in unloaded:
-                reload_module(done)
+                quietly(reload_module, done)
             die(f'{name} would also claim {dev.name} and is in use'
                 f'{" by " + " ".join(busy) if busy else ""}, so it cannot be '
                 f'unloaded and this kernel cannot keep it from binding first. '
@@ -349,7 +364,7 @@ def clear_competitors(dev, wanted):
             unload_module(name)
         except RuntimeError as e:
             for done in unloaded:
-                reload_module(done)
+                quietly(reload_module, done)
             die(f'could not unload the competing driver {name} ({e}). Nothing was changed.')
         print(f'Unloaded the unused {name} module so it cannot claim {dev.name}; '
               'it is loaded again at detach.')
@@ -358,10 +373,17 @@ def clear_competitors(dev, wanted):
 
 
 def reload_module(name):
+    run('modprobe', name)
+
+
+def module_setting(profile, key):
+    """A setting the loaded driver reports about itself, or None."""
     try:
-        run('modprobe', name)
-    except RuntimeError as e:
-        warn(f'{name} was not loaded again: {e}')
+        text = (PROC / 'driver' / profile['module'] / 'params').read_text()
+    except OSError:
+        return None
+    found = re.search(rf'^{re.escape(key)}: (\S+)$', text, re.M)
+    return found.group(1) if found else None
 
 
 # --- Device nodes -----------------------------------------------------------
@@ -479,13 +501,15 @@ def status():
             state = 'trusted'
         elif is_held(dev):
             state = 'held'
+        elif master(dev) is None:
+            state = 'UNKNOWN (PCI command unreadable)'
         else:
             state = 'UNHELD (manual)'
         drv = driver(dev)
         print(f'{dev.name}  {ident(dev)}'
               f'  class {get(dev / "class")}  {state}'
               f'  driver {drv or "-"}'
-              f'  bus mastering {"on" if master(dev) else "off"}')
+              f'  bus mastering {MASTER[master(dev)]}')
         health = link_report(dev)
         if health:
             print('    link: ' + health)
@@ -525,14 +549,54 @@ def choose(name, candidates, what):
 
 
 def quietly(action, *args):
-    """An undo step: report a failure, never raise."""
+    """A clean-up step: report a failure, never raise. True if it worked."""
     try:
         action(*args)
+        return True
     except (OSError, RuntimeError) as e:
-        warn(f'while undoing: {e}')
+        warn(f'{action.__name__} {" ".join(str(a) for a in args)}: {e}')
+        return False
 
 
-def authorise_dock(name, undo):
+def step(problems, what, action, *args):
+    """A clean-up step whose failure is kept in @problems as @what."""
+    if not quietly(action, *args) and what not in problems:
+        problems.append(what)
+
+
+def restore_policy(path, value):
+    put(path, value)
+    if get(path) != value:
+        raise RuntimeError(f'{path.name} reads {get(path)}, not {value}')
+
+
+def policy_back(path, value, problems):
+    """Put a host policy switch back, check it, and say so if it is not."""
+    step(problems, f'{path.name} is not back at {value}: set it by hand '
+         f'(echo {value} | sudo tee {path})', restore_policy, path, value)
+
+
+def save_state(name, state):
+    STATE.mkdir(mode=0o700, exist_ok=True)
+    (STATE / (name + '.json')).write_text(json.dumps(state) + '\n')
+
+
+def forget_state(name):
+    for suffix in ('.json', '.pm'):
+        (STATE / (name + suffix)).unlink(missing_ok=True)
+
+
+def deauthorise_if_unused(dock, problems):
+    if any(trusted(d) for d in functions()):
+        return
+    if get(dock / 'authorized') == '1':
+        if quietly(put, dock / 'authorized', '0'):
+            print(f'Dock {dock.name} is no longer authorised for PCIe.')
+        else:
+            problems.append(f'dock {dock.name} is still authorised')
+
+
+def authorise_dock(name, undo, problems):
     waiting = docks('0')
     stuck = docks('1')
     if not waiting and len(stuck) == 1:
@@ -553,7 +617,7 @@ def authorise_dock(name, undo):
         put(dock / 'authorized', '1')
         # If the attach fails later, the dock goes back to where it was,
         # unless something behind it is trusted by then.
-        undo.callback(quietly, deauthorise_if_unused, dock)
+        undo.callback(deauthorise_if_unused, dock, problems)
         if name:
             appeared = wait_for(lambda: any(d.name == name for d in functions()), 20)
         else:
@@ -561,19 +625,37 @@ def authorise_dock(name, undo):
         if not appeared:
             die(f'{name or "no graphics function"} did not appear behind the dock')
     finally:
-        put(POLICY, policy)
-
-
-def deauthorise_if_unused(dock):
-    if any(trusted(d) for d in functions()):
-        return
-    if get(dock / 'authorized') == '1':
-        put(dock / 'authorized', '0')
-        print(f'Dock {dock.name} is no longer authorised for PCIe.')
+        policy_back(POLICY, policy, problems)
+    if problems:
+        die('the admission switch could not be put back; undoing the attach')
 
 
 def distrust(dev):
     put(root_of(dev) / 'distrust', dev.name)
+
+
+def withdraw(dev, problems):
+    """Take trust back and verify the hold; a doubt is kept in @problems."""
+    if not dev.exists():
+        return
+    if trusted(dev):
+        quietly(distrust, dev)
+    if not is_held(dev):
+        problems.append(f'{dev.name} is NOT verified held ({hold_state(dev)}): '
+                        'leave the dock plugged in')
+
+
+def unwound(journal, problems):
+    """Last undo step of a failed attach: say what is left, keep its record."""
+    if not problems:
+        if 'name' in journal:
+            forget_state(journal['name'])
+        return
+    print('sl7-egpu: the attach was undone, but not completely:', file=sys.stderr)
+    for problem in problems:
+        print(f'  - {problem}', file=sys.stderr)
+    print('  "sudo sl7-egpu detach" retries what this tool recorded; a switch it '
+          'names with a command is yours to set.', file=sys.stderr)
 
 
 def attach(args):
@@ -591,10 +673,19 @@ def attach(args):
     module_dir = Path(args.module_dir).resolve() if args.module_dir else None
     if module_dir and not module_dir.is_dir():
         die(f'{module_dir} is not a directory')
+    # The host's MSI permission for this one trust: 'Y', 'N', or None to
+    # leave it as the administrator set it.
+    if profile:
+        want_msi = 'N' if args.no_msi else 'Y'
+    else:
+        want_msi = 'Y' if args.msi else 'N' if args.no_msi else None
 
+    problems = []
+    journal = {}
     with contextlib.ExitStack() as undo:
+        undo.callback(unwound, journal, problems)
         if not functions():
-            authorise_dock(name, undo)
+            authorise_dock(name, undo, problems)
         want = (lambda d: get(d / 'vendor')[2:] == profile['vendor']) if profile \
             else (lambda d: True)
         dev = choose(name, [d for d in functions()
@@ -602,24 +693,40 @@ def attach(args):
                      'a held function behind a dock' +
                      (f' that {args.driver} could drive' if profile else ''))
         if not is_held(dev):
-            die(f'{dev.name} is not in the held state')
+            die(f'{dev.name} is not verified held ({hold_state(dev)})')
+        if (STATE / (dev.name + '.json')).exists():
+            die(f'an earlier detach of {dev.name} left work unfinished; '
+                'run "sudo sl7-egpu detach" first')
         if profile and ident(dev) not in profile['verified'] and not args.unverified:
             known = ', '.join(f'{v} ({k})' for k, v in profile['verified'].items())
             die(f'{dev.name} is {ident(dev)}; the {args.driver} path has only been '
                 f'run with {known}. Use --unverified to try it anyway.')
 
         state = {'driver': args.driver, 'loaded': [], 'reload': [], 'nodes': []}
+        journal['name'] = dev.name
+        save_state(dev.name, state)
         fresh = False
         if profile:
             core = profile['module']
-            # Let udev finish loading whatever the new device asked for.
-            quietly(run, 'udevadm', 'settle', '--timeout=10')
-            state['reload'] = clear_competitors(dev, core)
+            setting = '1' if want_msi == 'Y' else '0'
+            for opt in args.option:
+                key, value = opt.split('=', 1)
+                if key == profile['msi_option'] and value != setting:
+                    die(f'--option {opt} contradicts {"--no-msi" if args.no_msi else "MSI"}; '
+                        'nothing was changed')
+            try:
+                # Let udev finish loading whatever the new device asked for.
+                run('udevadm', 'settle', '--timeout=10')
+                state['reload'] = clear_competitors(dev, core)
+            except RuntimeError as e:
+                die(f'cannot tell which drivers would claim {dev.name} ({e}); it stays held.')
+            save_state(dev.name, state)
             for mod in state['reload']:
-                undo.callback(reload_module, mod)
+                undo.callback(step, problems, f'{mod} was not loaded again',
+                              reload_module, mod)
             if not module_loaded(core):
                 options = list(profile['options'])
-                options.append(f'{profile["msi_option"]}={0 if args.no_msi else 1}')
+                options.append(f'{profile["msi_option"]}={setting}')
                 options += args.option
                 try:
                     load_module(core, module_dir, options)
@@ -627,14 +734,31 @@ def attach(args):
                     die(f'the {core} driver is not available ({e}). {dev.name} stays held.')
                 fresh = True
                 state['loaded'].append(core)
-                undo.callback(quietly, unload_module, core)
+                save_state(dev.name, state)
+                undo.callback(step, problems, f'{core} is still loaded', unload_module, core)
                 print(f'Loaded {core} ({" ".join(options)}).')
-            elif args.option or module_dir:
-                warn(f'{core} was already loaded: --module-dir and --option were not applied')
-            if driver(dev) or not is_held(dev):
-                die(f'{dev.name} left the held state while its driver loaded')
-            rivals = [n for n in resolve_alias(dev)
-                      if n != core.replace('-', '_') and module_loaded(n)]
+                seen = module_setting(profile, profile['msi_setting'])
+                if seen is not None and seen != setting:
+                    die(f'{core} reports {profile["msi_setting"]}={seen}, not {setting}; '
+                        f'{dev.name} stays held.')
+            else:
+                if args.option or module_dir:
+                    die(f'{core} is already loaded, so --module-dir and --option cannot '
+                        f'take effect. Unload it or drop them. {dev.name} stays held.')
+                seen = module_setting(profile, profile['msi_setting'])
+                if seen != setting:
+                    die(f'the loaded {core} module reports {profile["msi_setting"]}='
+                        f'{seen if seen is not None else "(unreadable)"}, but this attach '
+                        f'needs {setting}. Unload it, or use '
+                        f'{"--no-msi" if setting == "1" else "MSI"}. {dev.name} stays held.')
+            if not is_held(dev):
+                die(f'{dev.name} left the held state while its driver loaded '
+                    f'({hold_state(dev)})')
+            try:
+                rivals = [n for n in resolve_alias(dev)
+                          if n != core.replace('-', '_') and module_loaded(n)]
+            except RuntimeError as e:
+                die(f'cannot tell which drivers would claim {dev.name} ({e}); it stays held.')
             if rivals:
                 die(f'{" ".join(rivals)} loaded again before trust could be granted; '
                     f'{dev.name} stays held.')
@@ -642,51 +766,70 @@ def attach(args):
         print(f'Trusting {dev.name} ({ident(dev)}). '
               'No IOMMU confines it: its driver lets it read and write all memory.')
         pm_ctrl = dev / 'power' / 'control'
-        prev_pm = get(pm_ctrl) if pm_ctrl.exists() else None
-        if prev_pm is not None:
+        if pm_ctrl.exists():
+            state['pm'] = get(pm_ctrl)
+            save_state(dev.name, state)
             put(pm_ctrl, 'on')
-            undo.callback(quietly, put, pm_ctrl, prev_pm)
-            state['pm'] = prev_pm
-        use_msi = args.msi or (profile is not None and not args.no_msi)
-        prev_msi = get(MSI) if use_msi else None
+            undo.callback(step, problems,
+                          f'runtime power control of {dev.name} is not back at {state["pm"]}',
+                          put, pm_ctrl, state['pm'])
+        prev_msi = get(MSI)
+        if want_msi:
+            # Recorded and registered before the switch is touched, and
+            # before trust.
+            state['msi'] = prev_msi
+            save_state(dev.name, state)
+            undo.callback(policy_back, MSI, prev_msi, problems)
+            put(MSI, want_msi)
+            if get(MSI) != want_msi:
+                die(f'trusted_msi would not take {want_msi}; {dev.name} stays held.')
+        msi_allowed = get(MSI) == 'Y'
         try:
-            if use_msi:
-                put(MSI, 'Y')
             put(root_of(dev) / 'trust', dev.name)
         except OSError as e:
             die(f'{dev.name} got no driver ({e.strerror}); it is held again. '
                 'Is the driver module installed and loaded?')
-        finally:
-            if use_msi:
-                put(MSI, prev_msi)
-        undo.callback(quietly, distrust, dev)
+        # From here a failure must take trust back before anything else.
+        undo.callback(withdraw, dev, problems)
+        if want_msi:
+            policy_back(MSI, prev_msi, problems)
+            if problems:
+                die(f'trusted_msi could not be put back to {prev_msi}; withdrawing trust.')
+            del state['msi']
+            save_state(dev.name, state)
         if profile and driver(dev) != args.driver:
             die(f'{dev.name} was claimed by {driver(dev)}, not {args.driver}; '
                 'trust is being withdrawn.')
         print(f'{dev.name} is bound to {driver(dev)}'
-              f'{", MSI allowed" if use_msi else ", legacy interrupt"}.')
+              f'{", MSI allowed" if msi_allowed else ", legacy interrupt"}.')
 
         if profile:
             try:
-                made = profile_nodes(profile, profile['module'], fresh, gid)
+                # Minor 0 is only known for one card in a driver instance
+                # this attach started.
+                alone = fresh and module_devices(profile['module']) == [dev.name]
+                made = profile_nodes(profile, profile['module'], alone, gid)
                 state['nodes'] += made
+                save_state(dev.name, state)
                 undo.callback(remove_nodes, made)
                 compute = profile['compute']
                 if not args.no_uvm:
                     if not module_loaded(compute):
                         load_module(compute, module_dir, [])
                         state['loaded'].append(compute)
-                        undo.callback(quietly, unload_module, compute)
+                        save_state(dev.name, state)
+                        undo.callback(step, problems, f'{compute} is still loaded',
+                                      unload_module, compute)
                     made = profile_nodes(profile, compute, True, gid)
                     state['nodes'] += made
+                    save_state(dev.name, state)
                     undo.callback(remove_nodes, made)
             except (OSError, RuntimeError) as e:
                 die(f'{args.driver} bound, but its setup failed ({e}); undoing the attach.')
         else:
             wait_for(lambda: any(n.name.startswith('renderD') for n in drm_nodes(dev)), 8)
 
-        STATE.mkdir(mode=0o700, exist_ok=True)
-        (STATE / (dev.name + '.json')).write_text(json.dumps(state) + '\n')
+        save_state(dev.name, state)
         undo.pop_all()
 
     status()
@@ -698,23 +841,26 @@ def attach(args):
 
 # --- detach -----------------------------------------------------------------
 
-def saved_state(dev):
-    path = STATE / (dev.name + '.json')
+def saved_state(name):
+    path = STATE / (name + '.json')
     state = {}
     if path.exists():
         try:
             state = json.loads(path.read_text())
         except ValueError:
             warn(f'{path} is unreadable; nothing is restored from it')
-    legacy = STATE / (dev.name + '.pm')
+    legacy = STATE / (name + '.pm')
     if legacy.exists():
         state.setdefault('pm', get(legacy))
     return state
 
 
-def forget_state(dev):
-    for suffix in ('.json', '.pm'):
-        (STATE / (dev.name + suffix)).unlink(missing_ok=True)
+def recorded():
+    """Functions this tool still has a record for."""
+    if not STATE.is_dir():
+        return []
+    return sorted({p.stem for p in STATE.iterdir()
+                   if p.suffix in ('.json', '.pm') and re.fullmatch(BDF, p.stem)})
 
 
 def in_use(dev):
@@ -745,10 +891,75 @@ def in_use(dev):
     return None
 
 
+def cleanup(name, state):
+    """Host-side work left after @name is held or gone. Returns what could
+    not be done; that stays recorded so that a later detach retries it."""
+    left = []
+    dev = PCI / name
+    profile = PROFILES.get(state.get('driver') or '')
+    if 'msi' in state:
+        if quietly(restore_policy, MSI, state['msi']):
+            del state['msi']
+        else:
+            left.append(f'trusted_msi is not back at {state["msi"]}')
+    if 'pm' in state:
+        if not dev.exists() or quietly(put, dev / 'power' / 'control', state['pm']):
+            del state['pm']
+        else:
+            left.append(f'runtime power control of {name} is not back at {state["pm"]}')
+    if profile:
+        core, compute = profile['module'], profile['compute']
+        sharing = [b for b in module_devices(core) if b != name]
+        if sharing:
+            # The modules and the shared nodes belong to the last user.
+            heir = next((n for n in recorded() if n in sharing), None)
+            if heir:
+                other = saved_state(heir)
+                for key in ('loaded', 'reload', 'nodes'):
+                    other[key] = other.get(key, []) + \
+                        [v for v in state.get(key, []) if v not in other.get(key, [])]
+                save_state(heir, other)
+                print(f'    {core} still drives {heir}: its modules and device nodes '
+                      'go when that card is detached.')
+            else:
+                print(f'    {core} still drives {" ".join(sharing)}: its modules and '
+                      'device nodes are left in place.')
+            state['loaded'], state['nodes'], state['reload'] = [], [], []
+        else:
+            for mod in (compute, core):
+                if mod in state.get('loaded', []):
+                    if not module_loaded(mod) or quietly(unload_module, mod):
+                        state['loaded'].remove(mod)
+                    else:
+                        left.append(f'{mod} is still loaded')
+            if not state.get('loaded'):
+                remove_nodes(state.get('nodes', []))
+                state['nodes'] = []
+    if not state.get('loaded'):
+        for mod in list(state.get('reload', [])):
+            if module_loaded(mod) or quietly(reload_module, mod):
+                state['reload'].remove(mod)
+            else:
+                left.append(f'{mod} was not loaded again')
+    if left:
+        save_state(name, state)
+    else:
+        forget_state(name)
+    return left
+
+
 def detach(args):
     name, force, keep_tunnel = args.function, args.force, args.keep_tunnel
     mine = [d for d in functions() if trusted(d)]
-    targets = [choose(name, mine, 'a trusted function')] if name else mine
+    # Records of functions that are no longer trusted (held, or gone with the
+    # dock): an earlier attach or detach left host-side work unfinished.
+    stale = [n for n in recorded() if n not in {d.name for d in mine}]
+    if name and name in stale:
+        targets, stale = [], [name]
+    elif name:
+        targets, stale = [choose(name, mine, 'a trusted function')], []
+    else:
+        targets = mine
     affected_roots = []
     for dev in targets:
         r = root_of(dev)
@@ -756,7 +967,63 @@ def detach(args):
             affected_roots.append(r)
     if not targets and not name:
         affected_roots = roots()
-    if not affected_roots and not name and not keep_tunnel:
+
+    if not force:
+        for dev in targets:
+            reason = in_use(dev)
+            if reason:
+                die(reason)
+
+    left = []
+    for dev in targets:
+        state = saved_state(dev.name)
+        profile = PROFILES.get(state.get('driver') or '')
+        # The compute module first: it refuses to go while it has a client.
+        if profile and not [b for b in module_devices(profile['module']) if b != dev.name]:
+            compute = profile['compute']
+            if compute in state.get('loaded', []) and module_loaded(compute):
+                try:
+                    unload_module(compute)
+                except RuntimeError as e:
+                    die(f'{compute} would not unload ({e}): {dev.name} is still in use '
+                        'and still trusted. Leave the dock plugged in.')
+        distrust(dev)
+        if not is_held(dev):
+            die(f'{dev.name} could not be verified held ({hold_state(dev)}); '
+                'leave the dock plugged in')
+        print(f'{dev.name} is verified held: no driver, bus mastering off.')
+        health = link_report(dev)
+        if health:
+            print(f'    link when released: {health}')
+            state_now = link(dev)
+            if state_now and state_now[0] != state_now[1]:
+                print('    The link is below what the card can do. If it stays there '
+                      'on the next attach, power-cycle the enclosure.')
+        was = state.get('pm')
+        todo = cleanup(dev.name, state)
+        if was and not any('power control' in t for t in todo):
+            print(f'    runtime power control back to {was}.')
+        left += todo
+    for old in stale:
+        dev = PCI / old
+        if dev.exists() and not is_held(dev):
+            die(f'{old} has unfinished clean-up but is not verified held '
+                f'({hold_state(dev)}); leave the dock plugged in')
+        print(f'{old}: finishing the clean-up an earlier run left.')
+        left += cleanup(old, saved_state(old))
+    if left:
+        print('Host clean-up is NOT finished:', file=sys.stderr)
+        for item in left:
+            print(f'  - {item}', file=sys.stderr)
+        die('the functions above are held, but the dock was left as it is. '
+            'Fix the cause and run "sudo sl7-egpu detach" again.')
+    if keep_tunnel:
+        print('The dock stays authorised (--keep-tunnel). Do not unplug it.')
+        return
+
+    if not affected_roots:
+        if name:
+            return
         # No root at all: one that was refused or lost leaves its dock
         # authorised.
         stuck = docks('1')
@@ -765,57 +1032,6 @@ def detach(args):
             print(f'Dock {dock.name} had no PCIe root; it is no longer authorised.')
         print('The dock can be unplugged.' if stuck or docks('0') else
               'No dock found.')
-        return
-
-    if not force:
-        for dev in targets:
-            reason = in_use(dev)
-            if reason:
-                die(reason)
-
-    for dev in targets:
-        state = saved_state(dev)
-        loaded = state.get('loaded', [])
-        profile = PROFILES.get(state.get('driver') or '')
-        others = [d for d in functions()
-                  if d != dev and profile and driver(d) == state.get('driver')]
-        # The compute module first: it refuses to go while it has a client.
-        if profile and not others:
-            compute = profile['compute']
-            if compute in loaded and module_loaded(compute):
-                try:
-                    unload_module(compute)
-                except RuntimeError as e:
-                    die(f'{compute} would not unload ({e}): {dev.name} is still in use '
-                        'and still trusted. Leave the dock plugged in.')
-        distrust(dev)
-        if not is_held(dev):
-            die(f'{dev.name} did not return to the held state; leave the dock plugged in')
-        if 'pm' in state:
-            quietly(put, dev / 'power' / 'control', state['pm'])
-        print(f'{dev.name} is held again: no driver, bus mastering off'
-              f'{", runtime power control back to " + state["pm"] if "pm" in state else ""}.')
-        health = link_report(dev)
-        if health:
-            print(f'    link when released: {health}')
-            state_now = link(dev)
-            if state_now and state_now[0] != state_now[1]:
-                print('    The link is below what the card can do. If it stays there '
-                      'on the next attach, power-cycle the enclosure.')
-        if profile and not others:
-            core = profile['module']
-            if core in loaded and module_loaded(core):
-                if module_devices(core):
-                    warn(f'{core} still drives another device; left loaded')
-                else:
-                    quietly(unload_module, core)
-            remove_nodes(state.get('nodes', []))
-        for mod in state.get('reload', []):
-            if not module_loaded(mod):
-                reload_module(mod)
-        forget_state(dev)
-    if keep_tunnel:
-        print('The dock stays authorised (--keep-tunnel). Do not unplug it.')
         return
 
     kept = False
@@ -829,8 +1045,8 @@ def detach(args):
             continue
         unheld = [d for d in remaining if not is_held(d)]
         if unheld:
-            die('cannot deauthorise while functions are still unheld/bound: '
-                f'{" ".join(d.name for d in unheld)}; unbind them first and leave the dock plugged in')
+            die('cannot deauthorise while functions are not verified held: '
+                f'{" ".join(d.name for d in unheld)}; leave the dock plugged in')
         for dock in docks_of_root(root, '1'):
             put(dock / 'authorized', '0')
             print(f'Dock {dock.name} is no longer authorised for PCIe.')
@@ -862,7 +1078,7 @@ def parse(argv):
         sys.exit(__doc__)
     only_attach = args.driver or args.module_dir or args.option or args.msi or \
         args.no_msi or args.no_uvm or args.group or args.unverified
-    only_profile = args.module_dir or args.option or args.no_msi or args.no_uvm or \
+    only_profile = args.module_dir or args.option or args.no_uvm or \
         args.group or args.unverified
     if (only_attach and args.command != 'attach') or \
        (only_profile and not args.driver) or (args.msi and args.no_msi) or \

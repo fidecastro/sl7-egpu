@@ -51,14 +51,25 @@ In order, and undone in reverse if any step fails:
    **If that module drives another device, the attach is refused** and nothing
    is changed.
 4. Loads `nvidia` with `NVreg_ModifyDeviceFiles=0 NVreg_EnableMSI=1` and any
-   `--option`. A module that is already loaded is used as it is.
-5. Sets the card's runtime power control to `on`, allows MSI for this one
-   trust (`trusted_msi`, put back to its previous value straight away), and
-   writes the function to `trust`. Checks that `nvidia`, and nothing else,
-   bound.
-6. Makes `/dev/nvidiactl` and `/dev/nvidia0` if they are missing, loads
-   `nvidia-uvm` and makes its two nodes. They are root-only unless `--group`
-   names a group that may use the card.
+   `--option`, and checks the MSI setting the driver then reports. A module
+   that is already loaded is used only if it reports the MSI setting this
+   attach needs; `--option` and `--module-dir` are refused with it, since they
+   could not take effect.
+5. Sets the card's runtime power control to `on`, sets `trusted_msi` to what
+   this attach asks for (`Y`, or `N` with `--no-msi`, whatever the host had),
+   writes the function to `trust`, and puts `trusted_msi` back. Checks that
+   `nvidia`, and nothing else, bound.
+6. Makes `/dev/nvidiactl`, and `/dev/nvidia0` when this attach started the
+   driver and the card is its only device, loads `nvidia-uvm` and makes its two
+   nodes. They are root-only unless `--group` names a group that may use the
+   card.
+
+If the list of candidate drivers cannot be read, or udev does not settle, the
+attach stops before any trust: it cannot tell what would bind.
+
+Trust is withdrawn first when a later step fails, and the hold is then checked.
+Anything the undo could not finish is listed, and stays recorded in
+`/run/sl7-egpu/` so that `sudo sl7-egpu detach` retries it.
 
 The card is not opened. NVIDIA allocates its interrupt vector when the first
 program opens the card and releases it at the last close, so an attached, idle
@@ -87,6 +98,17 @@ another function is still trusted.
 
 The report keeps three things apart: the hold, the dock's authorisation, and
 the health of the link. A clean detach says nothing about the link.
+
+"Verified held" means no driver, the hold override in place, and a PCI command
+register that was read and has bus mastering clear. A register that cannot be
+read is reported as unknown, never as held.
+
+If the card is held but the host-side work fails (a module that will not
+unload, a power setting or a module that cannot be put back), detach says so,
+exits with an error, keeps the record, and leaves the dock authorised. Run it
+again once the cause is fixed; it also works after the dock is gone. When
+another NVIDIA card uses the same modules, they and the shared nodes are left
+in place.
 
 ## What to expect from the link
 
@@ -119,5 +141,12 @@ and the tool has no observer: it does not gate anything on the link.
 - With the `nvidia` module already loaded for another card, the tool leaves the
   module and this card's device node to NVIDIA's own tools, and counts any
   NVIDIA client as a reason not to detach.
+- Two things are taken from one bench setup and not established in general:
+  that an idle, bound `nvidia` has a use count of zero once `nvidia-uvm` is
+  unloaded, and that the first card of a fresh driver instance is minor 0. If
+  the first is wrong somewhere, detach refuses when it need not.
+- Between the last check for a rival driver and the bind there is still a
+  moment in which another driver could register. Closing it needs the kernel
+  to bind a named driver; that change is proposed, not made.
 - Other NVIDIA cards, the trackpad-side port, sleep with the card attached and
   a display on the card have not been run.
