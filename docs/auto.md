@@ -86,9 +86,10 @@ is pulled. If it happens anyway:
 
 ## Limits
 
-- A freshly plugged dock usually drops off the bus about 0.2 s after it
-  appears and returns about 0.7 s later, then stays (11 of 13 fresh plugs in
-  one session, on both ports, whether or not anything was authorised). This
+- A freshly plugged dock often drops off the bus about 0.2 s after it
+  appears and returns about 0.7 s later, once, twice or three times before it
+  stays (6 of 13 fresh plugs in one session, on both ports, whether or not
+  anything was authorised). This
   is in the link bring-up, not in this tool, and its cause is not known yet.
   The automatic attach waits 0.6 s before touching a new dock and lets the
   dock's return start it again, so the only effect is a short delay.
