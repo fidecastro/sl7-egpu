@@ -35,16 +35,6 @@ Automatic attach is **off by default** and requires a root-owned `/etc/sl7-egpu/
 
 ---
 
-## Installing, and attaching without typing
-
-```bash
-sudo ./install.sh
-```
-
-puts the command in `/usr/local/bin`. An opt-in automatic mode attaches a card you have listed when a dock you have listed is plugged in, and detaches before sleep and shutdown: see [docs/auto.md](docs/auto.md). It is off by default and has so far only been run against fixtures, not on hardware.
-
----
-
 ## What has been verified on hardware
 
 Measured on a 15-inch Surface Laptop 7 with an AOOSTAR AG03 dock:
