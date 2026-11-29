@@ -3,9 +3,14 @@
 With this mode on, plugging in a dock you have listed attaches the card you
 have listed for it, with no command typed. It is off unless you turn it on.
 
-**Status: written and tested against fixtures only. It has not been run on
-hardware.** In particular, sleep with a card attached and pulling the cable
-while a GPU driver is bound have never been tested, by hand or otherwise.
+**Status: run on hardware on the hinge-side port, a few times.** With the
+installer's udev rule and service, a real plug bound a Radeon Pro WX 2100
+(render verified, audio left held) and a Tesla P4 with NVIDIA's driver (bound
+with MSI; that session's CUDA work was stopped by the bench before it began).
+A wrong card, an empty list, and MSI forced on the trackpad-side port were
+each refused with the dock released. Not run: automatic attach on the
+trackpad-side port, sleep or shutdown with a card attached, and a cable pull
+with a card in use.
 
 ## What it changes
 
@@ -62,10 +67,28 @@ attach or detach left work on record, or when more than one dock is waiting.
 A failed automatic attach undoes itself and leaves the dock unauthorised.
 `journalctl -u sl7-egpu-auto` shows what it did and why.
 
+## If the cable is pulled without a detach
+
+Run `sudo sl7-egpu detach` before unplugging; nothing can run before a cable
+is pulled. If it happens anyway:
+
+- The card is gone, and the tool's record of it is left behind. The next plug
+  finishes that record by itself (unloads what it loaded, removes its device
+  nodes) and then attaches as usual. `sudo sl7-egpu detach` does the same by
+  hand.
+- If that clean-up cannot finish, for example because a program still holds
+  the driver, the automatic attach stops and says so; fix the cause and run
+  `sudo sl7-egpu detach`.
+- Tested once: an idle Radeon with `amdgpu` bound, pulled at the hinge-side
+  port. The laptop and its desktop carried on, `amdgpu` logged errors while
+  the card vanished, and the card rendered again after replugging. A pull
+  with a card in use, or with NVIDIA's driver bound, has not been tested.
+
 ## Limits
 
-- **Unplugging is still yours to do properly.** Run `sudo sl7-egpu detach`
-  before pulling the cable. Nothing can run before a cable is pulled.
+- The first plug can fail: the kernel sometimes cannot bring the tunnel up,
+  and the dock drops off and returns about half a second later. The tool
+  reports that in one line and the dock's return is handled as a new plug.
 - Whether the plug event fires again after wake has not been checked on
   hardware. If it does not, `sudo sl7-egpu auto` after wake attaches.
 - If the card's link comes up degraded, the attach may fail; power-cycle the

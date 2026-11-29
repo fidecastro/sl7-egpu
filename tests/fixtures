@@ -14,6 +14,7 @@ import errno
 import importlib.machinery
 import importlib.util
 import io
+import shutil
 import sys
 import tempfile
 import unittest
@@ -134,6 +135,7 @@ class Machine:
         for link in list(self.t.PCI.iterdir()) + list(self.t.ROOTS.iterdir()):
             if self.root in link.resolve().parents or link.resolve() == self.root:
                 link.unlink()
+        shutil.rmtree(self.root, ignore_errors=True)   # so that it can come back
 
     def dev(self, bdf=GPU):
         return self.t.PCI / bdf
@@ -277,7 +279,9 @@ class Machine:
             raise RuntimeError(f'rmmod {name}: Module {name} is in use')
         if name != 'nvidia_uvm':
             for link in list((t.DRIVERS / name).iterdir()):
-                if link.is_symlink():                      # one of ours: unbind it
+                if link.is_symlink() and not link.resolve().exists():
+                    link.unlink()                          # the device left with its dock
+                elif link.is_symlink():                    # one of ours: unbind it
                     (link.resolve() / 'driver').unlink()
                     self.master(link.resolve(), False)
                     link.unlink()
@@ -1145,6 +1149,35 @@ class Auto(Case):
         code, out = self.m.tool('auto')
         self.assertFalse(code)
         self.assertEqual(self.m.trust_writes, writes)
+
+    def test_authorisation_refused_by_the_kernel(self):
+        self.config(self.P4 + 'module-dir = DIR\n')
+        self.m.refuse.add(('authorized', '1'))
+        code, out = self.m.tool('auto')
+        self.assertTrue(code)
+        self.assertIn('could not authorise dock 0-2 for PCIe', out)
+        self.assertIn('nothing was trusted', out)
+        self.untouched()
+        # The dock comes back as a new arrival: the next event attaches.
+        self.m.refuse.clear()
+        code, out = self.m.tool('auto')
+        self.assertFalse(code, out)
+        self.assertEqual(self.t.driver(self.m.dev()), 'nvidia')
+
+    def test_cable_pulled_without_a_detach(self):
+        self.config(self.P4 + 'module-dir = DIR\n')
+        self.assertFalse(self.m.tool('auto')[0])
+        self.m.put(self.m.dock / 'authorized', '0')          # the dock is gone, then back
+        self.assertFalse(self.m.dev().exists())
+        self.assertTrue((self.t.STATE / (GPU + '.json')).exists())
+        code, out = self.m.tool('auto')
+        self.assertFalse(code, out)
+        self.assertIn('which left without a detach', out)
+        self.assertIn('match [p4]', out)
+        self.assertEqual(self.m.trust_writes, [GPU + ' nvidia reserve'] * 2)
+        self.assertEqual(self.t.driver(self.m.dev()), 'nvidia')
+        self.assertEqual(self.m.tool('detach')[0], 0)
+        self.held_and_quiet()
 
     def test_docks_prints_the_value_to_list(self):
         self.t.os.geteuid = lambda: 1000                     # no root needed

@@ -702,7 +702,14 @@ def authorise_dock(name, undo, problems):
     remember_policy(POLICY, get(POLICY))
     put(POLICY, 'Y')
     try:
-        put(dock / 'authorized', '1')
+        try:
+            put(dock / 'authorized', '1')
+        except OSError as e:
+            # Seen on hardware: the tunnel fails to come up and the dock drops
+            # off the bus, to return a moment later as a new arrival.
+            die(f'the kernel could not authorise dock {dock.name} for PCIe '
+                f'({e.strerror or e}); nothing was trusted. If the dock comes back '
+                'by itself it is tried again; otherwise replug it.')
         # If the attach fails later, the dock goes back to where it was,
         # unless something behind it is trusted by then.
         undo.callback(deauthorise_if_unused, dock, problems)
@@ -1309,9 +1316,15 @@ def auto():
     if not entries:
         print(f'Automatic attach is not set up ({CONFIG} has no entries).')
         return
+    gone = [n for n in recorded() if not (PCI / n).exists()]
+    if gone and gone == recorded():
+        # The cable was pulled without a detach: the functions are gone and
+        # only the host-side work is left. Finish it, then carry on.
+        print(f'Finishing the record of {" ".join(gone)}, which left without a detach.')
+        detach(argparse.Namespace(function=None, force=False, keep_tunnel=False))
     if saved_state(HOST) or recorded():
         print('An earlier attach or detach is on record; automatic attach leaves '
-              'things as they are. See "sl7-egpu status".')
+              'things as they are. Run "sudo sl7-egpu detach".')
         return
     if functions():
         print('A dock is already authorised for PCIe; nothing to do.')
@@ -1416,12 +1429,16 @@ def main(argv=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             die('another sl7-egpu attach or detach is running')
-        if args.command == 'attach':
-            attach(args)
-        elif args.command == 'auto':
-            auto()
-        else:
-            detach(args)
+        try:
+            if args.command == 'attach':
+                attach(args)
+            elif args.command == 'auto':
+                auto()
+            else:
+                detach(args)
+        except OSError as e:
+            # What could be undone has been by now; say it in one line.
+            die(f'{e.strerror or e}' + (f' ({e.filename})' if e.filename else ''))
 
 
 if __name__ == '__main__':

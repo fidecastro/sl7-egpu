@@ -38,7 +38,10 @@ case "${1:-}" in
     install -m 0644 "$here/system/80-sl7-egpu.rules" "$rule"
     systemctl daemon-reload
     udevadm control --reload
-    systemctl enable --now "${hooks[@]}"
+    # The sleep hook runs a detach when started: enable it for the next sleep,
+    # and start only the shutdown hook, which does nothing until shutdown.
+    systemctl enable sl7-egpu-sleep.service
+    systemctl enable --now sl7-egpu-shutdown.service
     if [[ -f $conf/auto.conf ]]; then
         echo "Automatic attach is on for the entries in $conf/auto.conf."
     else
